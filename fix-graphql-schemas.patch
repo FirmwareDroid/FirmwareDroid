@@ -1,0 +1,216 @@
+diff --git a/source/api/v2/schema/APKscanSchema.py b/source/api/v2/schema/APKscanSchema.py
+index 9f92ea8..c62f0e7 100644
+--- a/source/api/v2/schema/APKscanSchema.py
++++ b/source/api/v2/schema/APKscanSchema.py
+@@ -21,12 +21,12 @@ class APKscanReportType(MongoengineObjectType):
+ 
+ class APKscanReportQuery(graphene.ObjectType):
+     apkscan_report_list = graphene.List(APKscanReportType,
+-                                        object_id=graphene.List(graphene.String),
++                                        object_id_list=graphene.List(graphene.String),
+                                         field_filter=graphene.Argument(ModelFilter),
+                                         name="apkscan_report_list"
+                                         )
+ 
+     @superuser_required
+     def resolve_apkscan_report_list(self, info, object_id_list=None, field_filter=None):
+-        return get_filtered_queryset(APKscanReport, object_id_list, filter)
++        return get_filtered_queryset(APKscanReport, object_id_list, field_filter)
+ 
+diff --git a/source/api/v2/schema/ApkScannerLogSchema.py b/source/api/v2/schema/ApkScannerLogSchema.py
+index 7bbdc5e..4509e83 100644
+--- a/source/api/v2/schema/ApkScannerLogSchema.py
++++ b/source/api/v2/schema/ApkScannerLogSchema.py
+@@ -16,7 +16,7 @@ class ApkScannerLogType(MongoengineObjectType):
+ 
+ class ApkScannerLogQuery(graphene.ObjectType):
+     apk_scanner_log_list = graphene.List(ApkScannerLogType,
+-                                         object_id=graphene.List(graphene.String),
++                                         object_id_list=graphene.List(graphene.String),
+                                          field_filter=graphene.Argument(ModelFilter),
+                                          name="apk_scanner_log_list"
+                                          )
+diff --git a/source/api/v2/schema/ApkleaksReportSchema.py b/source/api/v2/schema/ApkleaksReportSchema.py
+index 8d97278..e9e7e8f 100644
+--- a/source/api/v2/schema/ApkleaksReportSchema.py
++++ b/source/api/v2/schema/ApkleaksReportSchema.py
+@@ -21,7 +21,7 @@ class ApkleaksReportType(MongoengineObjectType):
+ 
+ class ApkleaksReportQuery(graphene.ObjectType):
+     apkleaks_report_list = graphene.List(ApkleaksReportType,
+-                                         object_id=graphene.List(graphene.String),
++                                         object_id_list=graphene.List(graphene.String),
+                                          field_filter=graphene.Argument(ModelFilter),
+                                          name="apkleaks_report_list"
+                                          )
+diff --git a/source/api/v2/schema/ApkleaksStatisticsReportSchema.py b/source/api/v2/schema/ApkleaksStatisticsReportSchema.py
+index 529ca5c..9d15b6e 100644
+--- a/source/api/v2/schema/ApkleaksStatisticsReportSchema.py
++++ b/source/api/v2/schema/ApkleaksStatisticsReportSchema.py
+@@ -17,7 +17,7 @@ class ApkleaksStatisticsReportType(MongoengineObjectType):
+ 
+ class ApkleaksStatisticsReportQuery(graphene.ObjectType):
+     apkleaks_statistics_report_list = graphene.List(ApkleaksStatisticsReportType,
+-                                                    object_id=graphene.List(graphene.String),
++                                                    object_id_list=graphene.List(graphene.String),
+                                                     field_filter=graphene.Argument(ModelFilter),
+                                                     name="apkleaks_statistics_report_list"
+                                                     )
+diff --git a/source/api/v2/schema/ExodusStatisticsReportSchema.py b/source/api/v2/schema/ExodusStatisticsReportSchema.py
+index e11f017..5f5c63a 100644
+--- a/source/api/v2/schema/ExodusStatisticsReportSchema.py
++++ b/source/api/v2/schema/ExodusStatisticsReportSchema.py
+@@ -17,7 +17,7 @@ class ExodusStatisticsReportType(MongoengineObjectType):
+ 
+ class ExodusStatisticsReportQuery(graphene.ObjectType):
+     exodus_statistics_report_list = graphene.List(ExodusStatisticsReportType,
+-                                                  object_id=graphene.List(graphene.String),
++                                                  object_id_list=graphene.List(graphene.String),
+                                                   field_filter=graphene.Argument(ModelFilter),
+                                                   name="exodus_statistics_report_list"
+                                                   )
+diff --git a/source/api/v2/schema/FlowDroidReportSchema.py b/source/api/v2/schema/FlowDroidReportSchema.py
+index 1c475bd..f0a01bc 100644
+--- a/source/api/v2/schema/FlowDroidReportSchema.py
++++ b/source/api/v2/schema/FlowDroidReportSchema.py
+@@ -21,12 +21,12 @@ class FlowDroidReportType(MongoengineObjectType):
+ 
+ class FlowDroidReportQuery(graphene.ObjectType):
+     flowdroid_report_list = graphene.List(FlowDroidReportType,
+-                                        object_id=graphene.List(graphene.String),
++                                        object_id_list=graphene.List(graphene.String),
+                                         field_filter=graphene.Argument(ModelFilter),
+                                         name="flowdroid_report_list"
+                                         )
+ 
+     @superuser_required
+     def resolve_flowdroid_report_list(self, info, object_id_list=None, field_filter=None):
+-        return get_filtered_queryset(FlowDroidReport, object_id_list, filter)
++        return get_filtered_queryset(FlowDroidReport, object_id_list, field_filter)
+ 
+diff --git a/source/api/v2/schema/MobsfscanSchema.py b/source/api/v2/schema/MobsfscanSchema.py
+index d8291e8..9b52c80 100644
+--- a/source/api/v2/schema/MobsfscanSchema.py
++++ b/source/api/v2/schema/MobsfscanSchema.py
+@@ -21,11 +21,11 @@ class MobSFScanReportType(MongoengineObjectType):
+ 
+ class MobSFScanReportQuery(graphene.ObjectType):
+     mobsfscan_report_list = graphene.List(MobSFScanReportType,
+-                                          object_id=graphene.List(graphene.String),
++                                          object_id_list=graphene.List(graphene.String),
+                                           field_filter=graphene.Argument(ModelFilter),
+                                           name="mobsfscan_report_list"
+                                           )
+ 
+     @superuser_required
+     def resolve_mobsfscan_report_list(self, info, object_id_list=None, field_filter=None):
+-        return get_filtered_queryset(MobSFScanReport, object_id_list, filter)
++        return get_filtered_queryset(MobSFScanReport, object_id_list, field_filter)
+diff --git a/source/api/v2/schema/QuarkEngineReportSchema.py b/source/api/v2/schema/QuarkEngineReportSchema.py
+index bc3907f..e8e665d 100644
+--- a/source/api/v2/schema/QuarkEngineReportSchema.py
++++ b/source/api/v2/schema/QuarkEngineReportSchema.py
+@@ -21,7 +21,7 @@ class QuarkEngineReportType(MongoengineObjectType):
+ 
+ class QuarkEngineReportQuery(graphene.ObjectType):
+     quark_engine_report_list = graphene.List(QuarkEngineReportType,
+-                                             object_id=graphene.List(graphene.String),
++                                             object_id_list=graphene.List(graphene.String),
+                                              field_filter=graphene.Argument(ModelFilter),
+                                              name="quark_engine_report_list"
+                                              )
+diff --git a/source/api/v2/schema/QuarkEngineStatisticsReportSchema.py b/source/api/v2/schema/QuarkEngineStatisticsReportSchema.py
+index b9bf7b5..75f3774 100644
+--- a/source/api/v2/schema/QuarkEngineStatisticsReportSchema.py
++++ b/source/api/v2/schema/QuarkEngineStatisticsReportSchema.py
+@@ -17,7 +17,7 @@ class QuarkEngineStatisticsReportType(MongoengineObjectType):
+ 
+ class QuarkEngineStatisticsReportQuery(graphene.ObjectType):
+     quark_engine_statistics_report_list = graphene.List(QuarkEngineStatisticsReportType,
+-                                                        object_id=graphene.List(graphene.String),
++                                                        object_id_list=graphene.List(graphene.String),
+                                                         field_filter=graphene.Argument(ModelFilter),
+                                                         name="quark_engine_statistics_report_list"
+                                                         )
+diff --git a/source/api/v2/schema/SuperReportSchema.py b/source/api/v2/schema/SuperReportSchema.py
+index 2e77603..0d0b5c3 100644
+--- a/source/api/v2/schema/SuperReportSchema.py
++++ b/source/api/v2/schema/SuperReportSchema.py
+@@ -21,7 +21,7 @@ class SuperReportType(MongoengineObjectType):
+ 
+ class SuperReportQuery(graphene.ObjectType):
+     super_report_list = graphene.List(SuperReportType,
+-                                      object_id=graphene.List(graphene.String),
++                                      object_id_list=graphene.List(graphene.String),
+                                       field_filter=graphene.Argument(ModelFilter),
+                                       name="super_report_list"
+                                       )
+diff --git a/source/api/v2/schema/SuperStatisticsReportSchema.py b/source/api/v2/schema/SuperStatisticsReportSchema.py
+index ac23dee..ee7f313 100644
+--- a/source/api/v2/schema/SuperStatisticsReportSchema.py
++++ b/source/api/v2/schema/SuperStatisticsReportSchema.py
+@@ -17,7 +17,7 @@ class SuperStatisticsReportType(MongoengineObjectType):
+ 
+ class SuperStatisticsReportQuery(graphene.ObjectType):
+     super_statistics_report_list = graphene.List(SuperStatisticsReportType,
+-                                                 object_id=graphene.List(graphene.String),
++                                                 object_id_list=graphene.List(graphene.String),
+                                                  field_filter=graphene.Argument(ModelFilter),
+                                                  name="super_statistics_report_list"
+                                                  )
+diff --git a/source/api/v2/schema/TrueseeingReportSchema.py b/source/api/v2/schema/TrueseeingReportSchema.py
+index ef94351..a577929 100644
+--- a/source/api/v2/schema/TrueseeingReportSchema.py
++++ b/source/api/v2/schema/TrueseeingReportSchema.py
+@@ -21,12 +21,12 @@ class TrueseeingReportType(MongoengineObjectType):
+ 
+ class TrueseeingReportQuery(graphene.ObjectType):
+     trueseeing_report_list = graphene.List(TrueseeingReportType,
+-                                        object_id=graphene.List(graphene.String),
++                                        object_id_list=graphene.List(graphene.String),
+                                         field_filter=graphene.Argument(ModelFilter),
+                                         name="trueseeing_report_list"
+                                         )
+ 
+     @superuser_required
+     def resolve_trueseeing_report_list(self, info, object_id_list=None, field_filter=None):
+-        return get_filtered_queryset(TrueseeingReport, object_id_list, filter)
++        return get_filtered_queryset(TrueseeingReport, object_id_list, field_filter)
+ 
+diff --git a/source/api/v2/schema/TruffleHogReportSchema.py b/source/api/v2/schema/TruffleHogReportSchema.py
+new file mode 100644
+index 0000000..c420148
+--- /dev/null
++++ b/source/api/v2/schema/TruffleHogReportSchema.py
+@@ -0,0 +1,31 @@
++# -*- coding: utf-8 -*-
++# This file is part of FirmwareDroid - https://github.com/FirmwareDroid/FirmwareDroid/blob/main/LICENSE.md
++# See the file 'LICENSE' for copying permission.
++import graphene
++from graphene_mongo import MongoengineObjectType
++from graphql_jwt.decorators import superuser_required
++from api.v2.types.GenericFilter import get_filtered_queryset, generate_filter
++from model import TruffleHogReport
++from graphene.relay import Node
++from api.v2.schema.ApkScannerReportSchema import ApkScannerReportInterface
++
++ModelFilter = generate_filter(TruffleHogReport)
++
++
++class TruffleHogReportType(MongoengineObjectType):
++    class Meta:
++        model = TruffleHogReport
++        interfaces = (ApkScannerReportInterface, Node)
++        name = "TruffleHogReport"
++
++
++class TruffleHogReportQuery(graphene.ObjectType):
++    trufflehog_report_list = graphene.List(TruffleHogReportType,
++                                           object_id_list=graphene.List(graphene.String),
++                                           field_filter=graphene.Argument(ModelFilter),
++                                           name="trufflehog_report_list"
++                                           )
++
++    @superuser_required
++    def resolve_trufflehog_report_list(self, info, object_id_list=None, field_filter=None):
++        return get_filtered_queryset(TruffleHogReport, object_id_list, field_filter)
