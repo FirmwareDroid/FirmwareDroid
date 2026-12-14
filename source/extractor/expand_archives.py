@@ -6,13 +6,14 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
-import filecmp
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from extractor.app_extractor import app_extractor
 from extractor.bin_extractor.payload_dumper_go import payload_dumper_go_extractor
 from extractor.binwalk_extractor import binwalk_extract
-from extractor.ext4_extractor import extract_dat, extract_simg_ext4, extract_ext4
+from extractor.ext4_extractor import extract_dat, extract_simg_ext4, extract_ext4, extract_ext4_debugfs
 from extractor.lpunpack_extractor import lpunpack_extractor
 from extractor.mount_extractor import mount_extract, simg2img_and_mount_extract
 from extractor.nb0_extractor import extract_nb0
@@ -230,7 +231,11 @@ def copy_link_or_file(src, dst, *, follow_symlinks=False):
         shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
 
 
-def extract_second_layer(firmware_archive_file_path, destination_dir, extracted_archive_dir_path, partition_name):
+def extract_second_layer(firmware_archive_file_path,
+                         destination_dir,
+                         extracted_archive_dir_path,
+                         partition_name,
+                         save=True):
     firmware_archive_file_path = os.path.abspath(firmware_archive_file_path)
     destination_dir = os.path.abspath(destination_dir)
     firmware_file_list = []
@@ -241,81 +246,114 @@ def extract_second_layer(firmware_archive_file_path, destination_dir, extracted_
         super_extract_dir = os.path.abspath(super_extract_dir)
         is_success = lpunpack_extractor(firmware_archive_file_path, super_extract_dir)
         if is_success:
-            logging.info("Successfully extracted super image.")
-            shutil.copytree(super_extract_dir,
-                            extracted_archive_dir_path,
-                            dirs_exist_ok=True,
-                            symlinks=True,
-                            ignore_dangling_symlinks=False,
-                            copy_function=copy_link_or_file)
-            dst_dir_path = os.path.join(extracted_archive_dir_path, os.path.basename(super_extract_dir))
-            logging.info(f"Extracted super image to: {dst_dir_path}")
-            firmware_file_list = create_firmware_file_list(dst_dir_path, partition_name)
+            logging.info(f"Extracted super image to: {super_extract_dir}")
+            firmware_file_list = create_firmware_file_list(super_extract_dir, partition_name, save=save)
     if not is_success:
         extract_image_file(firmware_archive_file_path, destination_dir)
         remove_fmd_temp_directories(destination_dir)
-        firmware_file_list = create_firmware_file_list(destination_dir, partition_name)
+        firmware_file_list = create_firmware_file_list(destination_dir, partition_name, save=save)
     return firmware_file_list
 
 
-def extract_third_layer(firmware_file_list, destination_dir, extracted_archive_dir_path, partition_name):
+def _extract_single_third_layer_file(firmware_file, destination_dir, partition_name, save=True):
     """
-    Extract firmware files within the firmware itself (third layer).
+    Extracts a single .apex or .capex file into its own sub_extract_folder
+    and indexes only the newly extracted files.
+    """
+    apex_path = firmware_file.absolute_store_path
+    if not (os.path.isfile(apex_path) and not os.path.islink(apex_path)):
+        return []
+
+    apex_file_name_no_ext = os.path.basename(apex_path).replace(".", "_")
+    sub_extract_folder = os.path.join(str(destination_dir), str(apex_file_name_no_ext))
+    os.makedirs(sub_extract_folder, exist_ok=True)
+
+    apex_extract_dir = tempfile.mkdtemp(dir=sub_extract_folder,
+                                        prefix=f"fmd_extract_{apex_file_name_no_ext}_")
+    apex_extract_dir = os.path.abspath(apex_extract_dir)
+    file_extension = os.path.splitext(apex_path)[1].lower()
+
+    with EXTRACTION_SEMAPHORE:
+        if file_extension == ".capex":
+            is_success = unblob_extract(apex_path,
+                                        apex_extract_dir,
+                                        depth=2,
+                                        worker_count=2,
+                                        allow_extension_list=THIRD_LAYER_SUPPORT_FILE_TYPES)
+        else:
+            is_success = unblob_extract(apex_path,
+                                        apex_extract_dir,
+                                        depth=1,
+                                        worker_count=2,
+                                        allow_extension_list=THIRD_LAYER_SUPPORT_FILE_TYPES)
+        if is_success:
+            file_path_list = get_file_list(apex_extract_dir)
+            for file_path in file_path_list:
+                file_name = os.path.basename(file_path).lower().strip()
+                if file_name.endswith(".img"):
+                    apex_payload_extract_dir = tempfile.mkdtemp(
+                        dir=sub_extract_folder,
+                        prefix=f"fmd_extract_apex_payload_{apex_file_name_no_ext}_",
+                    )
+                    apex_payload_extract_dir = os.path.join(
+                        os.path.abspath(apex_payload_extract_dir),
+                        f"{apex_file_name_no_ext}/",
+                    )
+                    os.makedirs(apex_payload_extract_dir, exist_ok=True)
+                    logging.info(f"Third layer extraction for: {file_name}, to: {apex_payload_extract_dir}")
+                    unblob_extract(file_path,
+                                   apex_payload_extract_dir,
+                                   depth=1,
+                                   worker_count=2)
+
+    remove_fmd_temp_directories(sub_extract_folder)
+    return create_firmware_file_list(
+        sub_extract_folder,
+        partition_name,
+        relative_root=destination_dir,
+        save=save,
+    )
+
+
+def extract_third_layer(firmware_file_list,
+                        destination_dir,
+                        extracted_archive_dir_path,
+                        partition_name,
+                        save=True):
+    """
+    Extract firmware files within the firmware itself (third layer), such as .apex and .capex.
+    Extracts and indexes only the newly extracted APEX/CAPEX directories in parallel.
 
     :param destination_dir: str - path to the directory where the data is extracted to.
     :param firmware_file_list: list(class:"FirmwareFile") - list of firmware files to extract.
     :param extracted_archive_dir_path: str - path to the directory where the extracted files are stored.
     :param partition_name: str - name of the partition.
+    :param save: bool - whether to persist created FirmwareFile documents immediately.
 
-    :return: list(class:"FirmwareFile") - list of extracted firmware files.
+    :return: list(class:"FirmwareFile") - list of newly extracted firmware files.
     """
     logging.info(f"Extracting third layer of the firmware archive: {len(firmware_file_list)} files")
+    target_files = [
+        fw_file for fw_file in firmware_file_list
+        if not fw_file.is_directory
+        and any(fw_file.name.endswith(ext) for ext in THIRD_LAYER_SUPPORT_FILE_TYPES)
+    ]
+    if not target_files:
+        return []
+
     all_firmware_files_extracted_list = []
-    for firmware_file in firmware_file_list:
-        if not firmware_file.is_directory and (any([firmware_file.name.endswith(file_extension)
-                                                    for file_extension in THIRD_LAYER_SUPPORT_FILE_TYPES])):
-            logging.info(f"Extracting third layer for: {firmware_file.name}")
-            if (os.path.isfile(firmware_file.absolute_store_path)
-                    and not os.path.islink(firmware_file.absolute_store_path)):
-                apex_file_name_no_ext = os.path.basename(firmware_file.absolute_store_path).replace(".", "_")
+    max_workers = min(4, len(target_files))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(_extract_single_third_layer_file, fw_file, destination_dir, partition_name, save)
+            for fw_file in target_files
+        ]
+        for future in as_completed(futures):
+            try:
+                all_firmware_files_extracted_list.extend(future.result())
+            except Exception as err:
+                logging.warning(f"Third layer extraction failed for an item in {partition_name}: {err}")
 
-                sub_extract_folder = str(os.path.join(str(destination_dir), str(apex_file_name_no_ext)))
-                os.makedirs(sub_extract_folder, exist_ok=True)
-
-                apex_extract_dir = tempfile.mkdtemp(dir=sub_extract_folder,
-                                                    prefix=f"fmd_extract_{apex_file_name_no_ext}_")
-                apex_extract_dir = os.path.abspath(apex_extract_dir)
-                file_extension = os.path.splitext(firmware_file.absolute_store_path)[1].lower()
-                if file_extension == ".capex":
-                    is_success = unblob_extract(firmware_file.absolute_store_path,
-                                                apex_extract_dir,
-                                                depth=2,
-                                                allow_extension_list=THIRD_LAYER_SUPPORT_FILE_TYPES)
-                else:
-                    is_success = unblob_extract(firmware_file.absolute_store_path,
-                                                apex_extract_dir,
-                                                depth=1,
-                                                allow_extension_list=THIRD_LAYER_SUPPORT_FILE_TYPES)
-                if is_success:
-                    file_path_list = get_file_list(apex_extract_dir)
-                    for file_path in file_path_list:
-                        file_name = os.path.basename(file_path).lower().strip()
-                        if file_name.endswith(".img"):
-                            apex_payload_extract_dir = tempfile.mkdtemp(dir=sub_extract_folder,
-                                                                        prefix=f"fmd_extract_apex_payload_{apex_file_name_no_ext}_")
-                            subfolder_path = str(apex_file_name_no_ext) + "/"
-                            apex_payload_extract_dir = os.path.abspath(apex_payload_extract_dir)
-                            apex_payload_extract_dir = os.path.join(apex_payload_extract_dir, subfolder_path)
-                            os.makedirs(apex_payload_extract_dir, exist_ok=True)
-                            logging.info(f"Third layer extraction for: {file_name}, to: {apex_payload_extract_dir}")
-                            unblob_extract(file_path,
-                                           apex_payload_extract_dir,
-                                           depth=1,
-                                           )
-
-                remove_fmd_temp_directories(destination_dir)
-                firmware_file_list = create_firmware_file_list(destination_dir, partition_name)
-                all_firmware_files_extracted_list.extend(firmware_file_list)
     return all_firmware_files_extracted_list
 
 
@@ -372,24 +410,168 @@ def remove_fmd_temp_directories(search_path):
                         logging.error(f"Failed to remove {file_path}: {err}")
 
 
+def detect_image_format(image_path):
+    """
+    Detect filesystem / container format from magic bytes in the first 2 KB.
+
+    :param image_path: str - path to the image file.
+    :return: str - one of 'sparse', 'erofs', 'ext4', 'f2fs', 'squashfs', or 'unknown'.
+    """
+    try:
+        with open(image_path, "rb") as f:
+            header = f.read(2048)
+    except OSError:
+        return "unknown"
+
+    if len(header) >= 4 and header[0:4] == b"\x3a\xff\x26\xed":
+        return "sparse"
+    if len(header) >= 4 and header[0:4] in (b"hsqs", b"sqsh"):
+        return "squashfs"
+    if len(header) >= 1028:
+        if header[1024:1028] == b"\xe2\xe1\xf5\xe0":
+            return "erofs"
+        if header[1024:1028] == b"\x10\x20\xf5\xf2":
+            return "f2fs"
+    if len(header) >= 1082 and header[1080:1082] == b"\x53\xef":
+        return "ext4"
+    return "unknown"
+
+
+def _extract_erofs_direct(image_path, extract_dir_path):
+    """Extract an EROFS image directly via fsck.erofs without sudo/mounting."""
+    fsck_bin = shutil.which("fsck.erofs")
+    if not fsck_bin:
+        return False
+    os.makedirs(extract_dir_path, exist_ok=True)
+    try:
+        res = subprocess.run(
+            [fsck_bin, f"--device={image_path}", f"--extract={extract_dir_path}", "--no-preserve"],
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        return res.returncode == 0
+    except Exception as err:
+        logging.warning(f"fsck.erofs failed for {image_path}: {err}")
+        return False
+
+
+def _extract_squashfs_direct(image_path, extract_dir_path):
+    """Extract a SquashFS image directly via unsquashfs."""
+    unsquashfs_bin = shutil.which("unsquashfs")
+    if not unsquashfs_bin:
+        return False
+    os.makedirs(extract_dir_path, exist_ok=True)
+    try:
+        res = subprocess.run(
+            [unsquashfs_bin, "-f", "-d", extract_dir_path, image_path],
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        return res.returncode == 0
+    except Exception as err:
+        logging.warning(f"unsquashfs failed for {image_path}: {err}")
+        return False
+
+
+def _extract_f2fs_direct(image_path, extract_dir_path):
+    """Extract an F2FS image in userspace via f2fs-extractor without kernel mounting."""
+    f2fs_bin = shutil.which("f2fs-extractor")
+    if not f2fs_bin:
+        return False
+    os.makedirs(extract_dir_path, exist_ok=True)
+    try:
+        res = subprocess.run(
+            [f2fs_bin, "extract", image_path, extract_dir_path],
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        if res.returncode != 0:
+            logging.warning(f"f2fs-extractor failed for {image_path} (rc={res.returncode}): {res.stderr.strip()}")
+            return False
+        return True
+    except Exception as err:
+        logging.warning(f"f2fs-extractor failed for {image_path}: {err}")
+        return False
+
+
+def _extract_raw_image_by_format(raw_image_path, extract_dir_path, fs_format):
+    """
+    Mount-first, format-aware extraction for a non-sparse raw filesystem image.
+    Preserves metadata/symlinks by mounting first when possible, then falls back to
+    fast native C tools (fsck.erofs, debugfs, unsquashfs) before pure-Python/unblob/binwalk.
+    """
+    if fs_format == "erofs":
+        if _extract_erofs_direct(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with fsck.erofs")
+            return True
+        if mount_extract(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with mount extractor")
+            return True
+    elif fs_format == "ext4":
+        if mount_extract(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with mount extractor")
+            return True
+        if extract_ext4_debugfs(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with debugfs")
+            return True
+        if extract_ext4(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with ext4extractor")
+            return True
+    elif fs_format == "f2fs":
+        if mount_extract(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with mount extractor (F2FS)")
+            return True
+        if _extract_f2fs_direct(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with f2fs-extractor")
+            return True
+    elif fs_format == "squashfs":
+        if _extract_squashfs_direct(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with unsquashfs")
+            return True
+    else:
+        if mount_extract(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with mount extractor")
+            return True
+        if extract_ext4_debugfs(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with debugfs")
+            return True
+        if extract_ext4(raw_image_path, extract_dir_path):
+            logging.debug("Image extraction successful with ext4extractor")
+            return True
+
+    if unblob_extract(raw_image_path, extract_dir_path, depth=25):
+        logging.debug("Image extraction successful with unblob extraction suite")
+        return True
+    if binwalk_extract(raw_image_path, extract_dir_path, recursive_extraction=True):
+        logging.debug("Image extraction successful with binwalk extraction suite")
+        return True
+    return False
+
+
 def extract_image_file(image_path, extract_dir_path):
     image_path = os.path.abspath(image_path)
     extract_dir_path = os.path.abspath(extract_dir_path)
-    logging.info(f"Attempt to extract image: {image_path} to: {extract_dir_path}")
-    if extract_simg_ext4(image_path, extract_dir_path):
-        logging.debug("Image extraction successful with simg_ext4extractor")
-    elif extract_ext4(image_path, extract_dir_path):
-        logging.debug("Image extraction successful with ext4extractor")
-    elif mount_extract(image_path, extract_dir_path):
-        logging.debug("Image extraction successful with mount extractor")
-    elif simg2img_and_mount_extract(image_path, extract_dir_path):
-        logging.debug("Image extraction successful with simg2img and mount extractor")
-    elif unblob_extract(image_path, extract_dir_path, depth=25):
-        logging.debug("Image extraction successful with unblob extraction suite")
-    elif binwalk_extract(image_path, extract_dir_path, recursive_extraction=True):
-        logging.debug("Image extraction successful with binwalk extraction suite")
+    fs_format = detect_image_format(image_path)
+    logging.info(f"Attempt to extract image ({fs_format}): {image_path} to: {extract_dir_path}")
+
+    if fs_format == "sparse":
+        with tempfile.TemporaryDirectory(dir=extract_dir_path, prefix="fmd_simg_raw_") as temp_raw_dir:
+            try:
+                raw_image_path = run_simg2img_convert(image_path, temp_raw_dir)
+                raw_format = detect_image_format(raw_image_path)
+                logging.info(f"Converted sparse image once to {raw_image_path} (detected inner format: {raw_format})")
+                if _extract_raw_image_by_format(raw_image_path, extract_dir_path, raw_format):
+                    return
+            except Exception as err:
+                logging.warning(f"Sparse image conversion/extraction failed for {image_path}: {err}")
     else:
-        raise RuntimeError(f"Could not extract data from image: {image_path} Maybe unknown format or mount error.")
+        if _extract_raw_image_by_format(image_path, extract_dir_path, fs_format):
+            return
+
+    raise RuntimeError(f"Could not extract data from image: {image_path} Maybe unknown format or mount error.")
 
 
 def is_enough_extracted(file_path):

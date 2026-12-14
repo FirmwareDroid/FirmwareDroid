@@ -49,6 +49,7 @@ Some of the tools and features included are:
   * [Payload-Dumper-Go](https://github.com/ssut/payload-dumper-go)
   * [lpunpack](https://github.com/LonelyFool/lpunpack_and_lpmake/tree/android11)
   * [imgpatchtools](https://github.com/erfanoabdi/imgpatchtools)
+  * [f2fs-extractor](https://github.com/Sushrut1101/f2fs-extractor)
 * Miscellaneous:
   * AndroidManifest Parsing
 * Dynamic Analysis:

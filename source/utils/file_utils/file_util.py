@@ -9,8 +9,11 @@ import shutil
 import logging
 from model import JsonFile
 import tempfile
+import threading
 import time
 from utils.encoder.JsonDefaultEncoder import DefaultJsonEncoder
+
+_THREAD_LOCAL_MAGIC = threading.local()
 
 
 def get_filenames(path):
@@ -255,11 +258,17 @@ def get_file_libmagic(file_path):
     """
     Get the file magic of the given file. Requires the libmagic library.
 
+    Uses a thread-local magic.Magic instance to avoid re-initializing the magic
+    database on every file and to remain thread-safe under parallel indexing.
+
     :param file_path: str - path to the file.
 
     :return: str - file magic.
 
     """
-    import magic
-    file_magic = magic.from_file(file_path)
-    return file_magic
+    magic_instance = getattr(_THREAD_LOCAL_MAGIC, "instance", None)
+    if magic_instance is None:
+        import magic
+        magic_instance = magic.Magic()
+        _THREAD_LOCAL_MAGIC.instance = magic_instance
+    return magic_instance.from_file(file_path)

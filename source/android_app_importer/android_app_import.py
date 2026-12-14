@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from shutil import copyfile
 from firmware_handler.firmware_file_search import get_firmware_file_list_by_md5
-from hashing.standard_hash_generator import sha256_from_file, md5_from_file, sha1_from_file
+from hashing.standard_hash_generator import create_checksums_from_file, sha256_from_file, md5_from_file, sha1_from_file
 from model import AndroidApp
 
 
@@ -22,25 +22,37 @@ def store_android_apps_from_firmware(search_path, firmware_app_store, firmware_f
     :return: list of class:'AndroidApp'
 
     """
+    md5_map = {}
+    for fw_file in firmware_file_list:
+        if fw_file.md5 and fw_file.md5 not in md5_map:
+            md5_map[fw_file.md5] = fw_file
+
     firmware_app_list = extract_android_app(search_path, firmware_app_store, firmware_file_list, partition_name)
     for android_app in firmware_app_list:
-        add_firmware_file_reference(android_app, firmware_file_list)
+        add_firmware_file_reference(android_app, firmware_file_list, md5_map=md5_map)
     return firmware_app_list
 
 
-def add_firmware_file_reference(android_app, firmware_file_list):
+def add_firmware_file_reference(android_app, firmware_file_list, md5_map=None):
     """
     Adds references between Android app and firmware files.
 
     :param android_app: class:'AndroidApp' - app to save reference to.
     :param firmware_file_list: list - class:'FirmwareFile'
+    :param md5_map: dict | None - optional precomputed {md5: FirmwareFile} lookup.
 
     """
-    firmware_file = list(filter(lambda x: x.md5 == android_app.md5, firmware_file_list))[0]
+    if md5_map is not None:
+        firmware_file = md5_map.get(android_app.md5)
+        if firmware_file is None:
+            raise IndexError(f"No FirmwareFile found matching md5 {android_app.md5}")
+    else:
+        firmware_file = next(x for x in firmware_file_list if x.md5 == android_app.md5)
     android_app.firmware_file_reference = firmware_file.id
     android_app.save()
     firmware_file.android_app_reference = android_app.id
-    firmware_file.save()
+    if not getattr(firmware_file, "_created", True):
+        firmware_file.save()
 
 
 def copy_apk_file(android_app, destination_folder, firmware_mount_path, apk_abs_path=None, has_relative_path=True):
@@ -232,7 +244,8 @@ def add_optimized_firmware_files(android_app, optimized_firmware_file_list, firm
             copyfile(opt_source_file_path, opt_store_path)
             optimized_firmware_file.is_on_disk = True
             optimized_firmware_file.absolute_store_path = os.path.abspath(opt_store_path)
-            optimized_firmware_file.save()
+            if not getattr(optimized_firmware_file, "_created", True):
+                optimized_firmware_file.save()
             logging.info(f"Exported file: {optimized_firmware_file.name}")
             firmware_file_id_list.append(optimized_firmware_file.id)
         else:
@@ -266,9 +279,7 @@ def create_android_app(filename,
     is_file = os.path.isfile(apk_abs_path)
     has_access = os.access(apk_abs_path, os.R_OK)
     if is_file and has_access:
-        sha256 = sha256_from_file(apk_abs_path)
-        md5 = md5_from_file(apk_abs_path)
-        sha1 = sha1_from_file(apk_abs_path)
+        md5, sha1, sha256 = create_checksums_from_file(apk_abs_path)
         file_size_bytes = os.path.getsize(apk_abs_path)
     else:
         raise ValueError(f"Could not create Android app: {filename} from {apk_abs_path}. "
@@ -297,14 +308,14 @@ def find_optimized_android_apps(search_path, search_filename, firmware_file_list
 
     """
     file_format_list = [".odex", ".art", ".vdex", ".apk.prof"]
-    optimized_firmware_file_list = []
-    for file_format in file_format_list:
-        filename = search_filename.replace(".apk", file_format)
-        file_path_list = find_file_in_directory(search_path, filename)
-        for file_path in file_path_list:
-            md5_hash = md5_from_file(file_path)
-            optimized_firmware_file_list.extend(get_firmware_file_list_by_md5(firmware_file_list, md5_hash))
-    return optimized_firmware_file_list
+    target_names = {search_filename.replace(".apk", fmt) for fmt in file_format_list}
+    search_prefix = os.path.realpath(os.path.abspath(str(search_path))).rstrip(os.sep) + os.sep
+    return [
+        fw_file for fw_file in firmware_file_list
+        if not fw_file.is_directory
+        and fw_file.name in target_names
+        and fw_file.absolute_store_path.startswith(search_prefix)
+    ]
 
 
 def find_file_in_directory(search_path, filename):

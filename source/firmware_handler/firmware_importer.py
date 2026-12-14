@@ -10,8 +10,9 @@ import os
 import shutil
 from queue import Empty
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from hashing.fuzzy_hash_creator import add_fuzzy_hashes
-from model import AndroidFirmware, FirmwareFile, AndroidApp
+from model import AndroidFirmware, FirmwareFile, AndroidApp, BuildPropFile
 from threading import Thread
 from firmware_handler.image_importer import find_image_firmware_file
 from context.context_creator import create_db_context, create_log_context
@@ -19,7 +20,7 @@ from firmware_handler.firmware_file_indexer import create_firmware_file_list, ad
 from firmware_handler.const_regex_patterns import BUILD_PROP_PATTERN_LIST, EXT_IMAGE_PATTERNS_DICT
 from android_app_importer.android_app_import import store_android_apps_from_firmware
 from firmware_handler.build_prop_parser import BuildPropParser
-from hashing.standard_hash_generator import md5_from_file, sha1_from_file, sha256_from_file
+from hashing.standard_hash_generator import create_checksums_from_file, md5_from_file, sha1_from_file, sha256_from_file
 from extractor.expand_archives import extract_first_layer, extract_second_layer, extract_third_layer
 from model.FirmwareImporterSetting import get_firmware_importer_setting
 from model.StoreSetting import get_active_store_by_index
@@ -159,18 +160,19 @@ def prepare_firmware_import(firmware_file_queue, create_fuzzy_hashes, store_path
         firmware_file_queue.task_done()
 
 
-def open_firmware(firmware_archive_file_path, temp_extract_dir):
+def open_firmware(firmware_archive_file_path, temp_extract_dir, save=True):
     """
     Extracts a firmware to the given folder.
 
     :param firmware_archive_file_path: str - path to the firmware to extract.
     :param temp_extract_dir: str - destination folder to extract the firmware to.
+    :param save: bool - whether to persist created FirmwareFile documents immediately.
 
     :return: list(class:FirmwareFile)
 
     """
     extract_first_layer(firmware_archive_file_path, temp_extract_dir)
-    archive_firmware_file_list = get_firmware_archive_content(temp_extract_dir)
+    archive_firmware_file_list = get_firmware_archive_content(temp_extract_dir, save=save)
     return archive_firmware_file_list
 
 
@@ -178,7 +180,9 @@ def create_partition_file_index(partition_name,
                                 file_pattern_list,
                                 archive_firmware_file_list,
                                 temp_extract_dir,
-                                partition_temp_dir):
+                                partition_temp_dir,
+                                save=True,
+                                check_already_extracted=True):
     """
     Gets a list of all files found in a specific partition.
 
@@ -188,21 +192,125 @@ def create_partition_file_index(partition_name,
     firmware archive.
     :param temp_extract_dir: str - path to the extraction directory.
     :param partition_temp_dir: str - path where the partition is read from.
+    :param save: bool - whether to persist created FirmwareFile documents immediately.
+    :param check_already_extracted: bool - whether to probe for pre-extracted partition folders.
 
     :return: list(class:'FirmwareFile') - with all found firmware files within a particular partition.
     """
-    partition_firmware_file_list, is_successful = create_partition_firmware_files(archive_firmware_file_list=archive_firmware_file_list,
-                                                                                  extracted_archive_dir_path=temp_extract_dir,
-                                                                                  file_pattern_list=file_pattern_list,
-                                                                                  partition_name=partition_name,
-                                                                                  temp_dir_path=partition_temp_dir)
+    partition_firmware_file_list, is_successful = create_partition_firmware_files(
+        archive_firmware_file_list=archive_firmware_file_list,
+        extracted_archive_dir_path=temp_extract_dir,
+        file_pattern_list=file_pattern_list,
+        partition_name=partition_name,
+        temp_dir_path=partition_temp_dir,
+        save=save,
+        check_already_extracted=check_already_extracted,
+    )
     return partition_firmware_file_list, is_successful
+
+
+def _move_dir_fast(src_dir, dst_dir):
+    """
+    Moves src_dir to dst_dir using shutil.move (O(1) rename on same filesystem),
+    falling back to copytree if needed.
+    """
+    os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
+    if os.path.exists(dst_dir):
+        shutil.rmtree(dst_dir, ignore_errors=True)
+    try:
+        shutil.move(src_dir, dst_dir)
+        os.makedirs(src_dir, exist_ok=True)
+    except Exception:
+        shutil.copytree(
+            src_dir,
+            dst_dir,
+            dirs_exist_ok=True,
+            symlinks=True,
+            ignore_dangling_symlinks=True,
+        )
+
+
+def _process_single_partition(partition_name,
+                              file_pattern_list,
+                              temp_extract_dir,
+                              archive_firmware_file_list,
+                              create_fuzzy_hashes,
+                              md5,
+                              store_paths,
+                              keep_files_on_disk,
+                              check_already_extracted):
+    firmware_app_list = []
+    build_prop_list = []
+    partition_firmware_file_list = []
+    is_successful = False
+
+    with tempfile.TemporaryDirectory(dir=store_paths["FIRMWARE_FOLDER_CACHE"],
+                                     suffix=f"fmd_extract_root_{partition_name}") as partition_temp_dir:
+        partition_firmware_file_list, is_successful = create_partition_file_index(
+            partition_name=partition_name,
+            file_pattern_list=file_pattern_list,
+            archive_firmware_file_list=archive_firmware_file_list,
+            temp_extract_dir=temp_extract_dir,
+            partition_temp_dir=partition_temp_dir,
+            save=False,
+            check_already_extracted=check_already_extracted,
+        )
+        if is_successful and partition_name != "super":
+            if len(partition_firmware_file_list) > 0:
+                firmware_app_store = os.path.join(store_paths["FIRMWARE_FOLDER_APP_EXTRACT"],
+                                                  md5,
+                                                  partition_name)
+                firmware_app_list = store_android_apps_from_firmware(partition_temp_dir,
+                                                                     firmware_app_store,
+                                                                     partition_firmware_file_list,
+                                                                     partition_name)
+                build_prop_list = extract_build_prop(partition_firmware_file_list, partition_temp_dir)
+                try:
+                    from firmware_security.pipeline import analyze_partition_directory
+                    partition_security_results = analyze_partition_directory(partition_name, partition_temp_dir)
+                except Exception as sec_err:
+                    logging.warning(f"Partition security analysis failed for {partition_name}: {sec_err}")
+                    partition_security_results = {}
+            else:
+                partition_security_results = {}
+            if create_fuzzy_hashes:
+                add_fuzzy_hashes(partition_firmware_file_list)
+
+            if keep_files_on_disk:
+                partition_store_path = os.path.join(store_paths["FIRMWARE_FOLDER_FILE_EXTRACT"],
+                                                    NAME_PARTITION_EXPORT_FOLDER,
+                                                    md5,
+                                                    partition_name)
+                try:
+                    _move_dir_fast(partition_temp_dir, partition_store_path)
+                    logging.info(f"Partition stored at {partition_store_path}: {partition_name}")
+                    for fw_file in partition_firmware_file_list:
+                        fw_file.is_on_disk = True
+                        fw_file.absolute_store_path = os.path.join(
+                            partition_store_path,
+                            fw_file.relative_path.lstrip("/")
+                        )
+                except Exception as e:
+                    logging.error(f"Partition storing error for {partition_store_path} - {partition_name} with error: {e}")
+
+    else:
+        partition_security_results = {}
+
+    partition_info = {
+        "is_import_success": is_successful,
+        "firmware_file_count": len(partition_firmware_file_list),
+        "android_app_count": len(firmware_app_list),
+        "build_prop_count": len(build_prop_list),
+    }
+    return (partition_name, is_successful, partition_firmware_file_list,
+            firmware_app_list, build_prop_list, partition_info, partition_security_results)
 
 
 def index_partitions(temp_extract_dir, files_dict, create_fuzzy_hashes, md5, store_paths, keep_files_on_disk):
     """
     Creates for every readable partition an index of all files. Special files (apk, build_properties, etc.)
-    are indexed in a separated lists for further processing.
+    are indexed in separated lists for further processing. Unpacks 'super' first, then processes
+    independent partitions in parallel.
 
     :param keep_files_on_disk: If true, extracted partition files will be stored in the FIRMWARE_FOLDER_FILE_EXTRACT.
     :param store_paths: dict(str, str) - paths of the store setting.
@@ -214,62 +322,68 @@ def index_partitions(temp_extract_dir, files_dict, create_fuzzy_hashes, md5, sto
     :return: dict - extensions of the original dict with all newly found files.
     """
     partition_info_dict = {}
-    for partition_name, file_pattern_list in EXT_IMAGE_PATTERNS_DICT.items():
-        firmware_app_list = []
-        build_prop_list = []
-        with tempfile.TemporaryDirectory(dir=store_paths["FIRMWARE_FOLDER_CACHE"],
-                                         suffix=f"fmd_extract_root_{partition_name}") as partition_temp_dir:
-            partition_firmware_file_list, is_successful = create_partition_file_index(partition_name=partition_name,
-                                                                                      file_pattern_list=file_pattern_list,
-                                                                                      archive_firmware_file_list=files_dict[
-                                                                                          "archive_firmware_file_list"],
-                                                                                      temp_extract_dir=temp_extract_dir,
-                                                                                      partition_temp_dir=partition_temp_dir)
-            if is_successful:
-                if partition_name == "super":
-                    files_dict["archive_firmware_file_list"].extend(partition_firmware_file_list)
-                else:
-                    files_dict["firmware_file_list"].extend(partition_firmware_file_list)
-                    if len(partition_firmware_file_list) > 0:
-                        firmware_app_store = os.path.join(store_paths["FIRMWARE_FOLDER_APP_EXTRACT"],
-                                                          md5,
-                                                          partition_name)
-                        firmware_app_list = store_android_apps_from_firmware(partition_temp_dir,
-                                                                             firmware_app_store,
-                                                                             files_dict["firmware_file_list"],
-                                                                             partition_name)
-                        files_dict["firmware_app_list"].extend(firmware_app_list)
-                        build_prop_list = extract_build_prop(partition_firmware_file_list, partition_temp_dir)
-                        files_dict["build_prop_file_list"].extend(build_prop_list)
-                    if create_fuzzy_hashes:
-                        add_fuzzy_hashes(partition_firmware_file_list)
+    has_pre_extracted = is_already_extracted(temp_extract_dir, None) is not None
 
-                    if keep_files_on_disk:
-                        try:
-                            partition_store_path = os.path.join(store_paths["FIRMWARE_FOLDER_FILE_EXTRACT"],
-                                                                NAME_PARTITION_EXPORT_FOLDER,
-                                                                md5,
-                                                                partition_name)
-                            shutil.copytree(partition_temp_dir,
-                                            partition_store_path,
-                                            dirs_exist_ok=True,
-                                            symlinks=True,
-                                            ignore_dangling_symlinks=True
-                                            )
-                            logging.info(f"Partition stored at {partition_store_path}: {partition_name}")
-                            for fw_file in partition_firmware_file_list:
-                                fw_file.is_on_disk = True
-                                fw_file.absolute_store_path = os.path.join(
-                                    partition_store_path,
-                                    fw_file.relative_path.lstrip("/")
-                                )
-                        except Exception as e:
-                            logging.error(f"Partition storing error for {partition_store_path} - {partition_name} with error: {e}")
+    if "super" in EXT_IMAGE_PATTERNS_DICT:
+        (_, is_successful, super_files, _, _, super_info, _) = _process_single_partition(
+            "super",
+            EXT_IMAGE_PATTERNS_DICT["super"],
+            temp_extract_dir,
+            files_dict["archive_firmware_file_list"],
+            create_fuzzy_hashes,
+            md5,
+            store_paths,
+            keep_files_on_disk,
+            has_pre_extracted,
+        )
+        partition_info_dict["super"] = super_info
+        if is_successful:
+            files_dict["archive_firmware_file_list"].extend(super_files)
 
-            partition_info_dict[partition_name] = {"is_import_success": is_successful,
-                                                   "firmware_file_count": len(partition_firmware_file_list),
-                                                   "android_app_count": len(firmware_app_list),
-                                                   "build_prop_count": len(build_prop_list)}
+    remaining_partitions = [
+        (name, patterns)
+        for name, patterns in EXT_IMAGE_PATTERNS_DICT.items()
+        if name != "super"
+    ]
+    archive_snapshot = list(files_dict["archive_firmware_file_list"])
+    max_workers = min(4, len(remaining_partitions)) or 1
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(
+                _process_single_partition,
+                partition_name,
+                file_pattern_list,
+                temp_extract_dir,
+                archive_snapshot,
+                create_fuzzy_hashes,
+                md5,
+                store_paths,
+                keep_files_on_disk,
+                has_pre_extracted,
+            ): partition_name
+            for partition_name, file_pattern_list in remaining_partitions
+        }
+        for future in as_completed(futures):
+            p_name = futures[future]
+            try:
+                (_, is_successful, p_files, p_apps, p_props, p_info, p_sec_results) = future.result()
+                partition_info_dict[p_name] = p_info
+                if is_successful:
+                    files_dict["firmware_file_list"].extend(p_files)
+                    files_dict["firmware_app_list"].extend(p_apps)
+                    files_dict["build_prop_file_list"].extend(p_props)
+                    if p_sec_results:
+                        files_dict.setdefault("partition_security_results", []).append(p_sec_results)
+            except Exception as err:
+                logging.error(f"Partition processing failed for {p_name}: {err}")
+                partition_info_dict[p_name] = {
+                    "is_import_success": False,
+                    "firmware_file_count": 0,
+                    "android_app_count": 0,
+                    "build_prop_count": 0,
+                }
+
     return files_dict, partition_info_dict
 
 
@@ -385,8 +499,7 @@ def import_firmware(original_filename,
             except Exception as e:
                 logging.error(f"Failed to remove {firmware_extract_path}: {e}")
         try:
-            sha1 = sha1_from_file(firmware_archive_file_path)
-            sha256 = sha256_from_file(firmware_archive_file_path)
+            _, sha1, sha256 = create_checksums_from_file(firmware_archive_file_path)
             ensure_file_readable(firmware_archive_file_path)
             try:
                 file_size = os.stat(firmware_archive_file_path).st_size
@@ -394,9 +507,7 @@ def import_firmware(original_filename,
                 file_size = -1
                 logging.warning(f"Failed to get file size for {firmware_archive_file_path}: {e}")
 
-            shutil.copy(firmware_archive_file_path, temp_extract_dir, follow_symlinks=False)
-            archive_copy_file_path = os.path.join(temp_extract_dir, original_filename)
-            archive_firmware_file_list = open_firmware(archive_copy_file_path, temp_extract_dir)
+            archive_firmware_file_list = open_firmware(firmware_archive_file_path, temp_extract_dir, save=False)
             files_dict["archive_firmware_file_list"].extend(archive_firmware_file_list)
             files_dict["firmware_file_list"].extend(archive_firmware_file_list)
 
@@ -418,11 +529,7 @@ def import_firmware(original_filename,
                 try:
                     intermediate_extraction_path = os.path.join(firmware_extract_path, NAME_INTERMEDIATE_EXPORT_FOLDER)
                     logging.info(f"Storing extracted firmware files to {intermediate_extraction_path}")
-                    shutil.copytree(temp_extract_dir,
-                                    intermediate_extraction_path,
-                                    dirs_exist_ok=True,
-                                    symlinks=True,
-                                    ignore_dangling_symlinks=True)
+                    _move_dir_fast(temp_extract_dir, intermediate_extraction_path)
                     for fw_file in files_dict.get("archive_firmware_file_list", []):
                         fw_file.is_on_disk = True
                         fw_file.absolute_store_path = os.path.join(
@@ -436,7 +543,7 @@ def import_firmware(original_filename,
                                                                          md5,
                                                                          version_detected,
                                                                          store_paths)
-            store_firmware_object(store_filename=store_filename,
+            firmware_obj = store_firmware_object(store_filename=store_filename,
                                   original_filename=original_filename,
                                   firmware_store_path=firmware_store_path,
                                   md5=md5,
@@ -450,6 +557,11 @@ def import_firmware(original_filename,
                                   firmware_file_list=files_dict["firmware_file_list"],
                                   has_fuzzy_hash_index=create_fuzzy_hashes,
                                   partition_info_dict=partition_info_dict)
+            try:
+                from firmware_security.pipeline import finalize_import_security_reports
+                finalize_import_security_reports(firmware_obj, temp_extract_dir, files_dict, save=True)
+            except Exception as sec_err:
+                logging.exception(f"Firmware security posture analysis failed for {original_filename}: {sec_err}")
             logging.info(f"Firmware import success for file: {original_filename}")
 
             if scan_modules and files_dict.get("firmware_app_list"):
@@ -463,11 +575,14 @@ def import_firmware(original_filename,
 
             try:
                 if files_dict["firmware_file_list"] and len(files_dict["firmware_file_list"]) > 0:
-                    firmware_file_id_object_list = []
-                    for firmware_file in files_dict["firmware_file_list"]:
-                        firmware_file_id_object_list.append(ObjectId(firmware_file.id))
-                    FirmwareFile.objects(pk__in=firmware_file_id_object_list).delete()
-                    logging.info("Cleanup: Removed firmware-files from DB")
+                    firmware_file_id_object_list = [
+                        ObjectId(firmware_file.id)
+                        for firmware_file in files_dict["firmware_file_list"]
+                        if firmware_file.id and not getattr(firmware_file, "_created", True)
+                    ]
+                    if firmware_file_id_object_list:
+                        FirmwareFile.objects(pk__in=firmware_file_id_object_list).delete()
+                        logging.info("Cleanup: Removed firmware-files from DB")
 
                 if files_dict["firmware_app_list"] and len(files_dict["firmware_app_list"]) > 0:
                     android_app_id_object_list = []
@@ -491,16 +606,17 @@ def import_firmware(original_filename,
                 logging.info(f"Cleanup: Firmware file moved to failed folder: {original_filename}")
 
 
-def get_firmware_archive_content(cache_temp_file_dir_path):
+def get_firmware_archive_content(cache_temp_file_dir_path, save=True):
     """
     Creates an index of the files within the firmware.
 
     :param cache_temp_file_dir_path: str - dir path in which the extracted files are.
+    :param save: bool - whether to persist created FirmwareFile documents immediately.
 
     :return: list class:'FirmwareFile'
     """
     firmware_files = []
-    top_level_firmware_files = create_firmware_file_list(cache_temp_file_dir_path, "/")
+    top_level_firmware_files = create_firmware_file_list(cache_temp_file_dir_path, "/", save=save)
     firmware_files.extend(top_level_firmware_files)
     return firmware_files
 
@@ -632,7 +748,9 @@ def create_partition_firmware_files(archive_firmware_file_list,
                                     extracted_archive_dir_path,
                                     file_pattern_list,
                                     partition_name,
-                                    temp_dir_path):
+                                    temp_dir_path,
+                                    save=True,
+                                    check_already_extracted=True):
     """
     Index all ext files of the given firmware. Creates a list of class:'FirmwareFile' from an accessible partition.
 
@@ -641,6 +759,8 @@ def create_partition_firmware_files(archive_firmware_file_list,
     :param partition_name: str - unique identifier of the partition.
     :param extracted_archive_dir_path: str - path of the root folder where the firmware archive was extracted to.
     :param archive_firmware_file_list: list(class:'FirmwareFile') - list of top level firmware files from the archive.
+    :param save: bool - whether to persist created FirmwareFile documents immediately.
+    :param check_already_extracted: bool - whether to probe for pre-extracted partition folders.
     :raises: RuntimeError - in case the system partition cannot be accessed.
 
     :return: list(class:'FirmwareFile') - list of files found in the image. In case the image could not be processed the
@@ -649,7 +769,11 @@ def create_partition_firmware_files(archive_firmware_file_list,
     is_successful = False
     partition_firmware_files = []
     try:
-        partition_folder = is_already_extracted(extracted_archive_dir_path, partition_name)
+        partition_folder = (
+            is_already_extracted(extracted_archive_dir_path, partition_name)
+            if check_already_extracted
+            else None
+        )
         if (partition_folder
                 and os.path.exists(partition_folder)
                 and os.path.isdir(partition_folder)
@@ -660,7 +784,7 @@ def create_partition_firmware_files(archive_firmware_file_list,
                             dirs_exist_ok=True,
                             symlinks=True,
                             ignore_dangling_symlinks=True)
-            firmware_file_list = create_firmware_file_list(temp_dir_path, partition_name)
+            firmware_file_list = create_firmware_file_list(temp_dir_path, partition_name, save=save)
             partition_firmware_files.extend(firmware_file_list)
             is_successful = True
         else:
@@ -672,11 +796,13 @@ def create_partition_firmware_files(archive_firmware_file_list,
                     firmware_file_list = extract_second_layer(image_firmware_file.absolute_store_path,
                                                               temp_dir_path,
                                                               extracted_archive_dir_path,
-                                                              partition_name)
+                                                              partition_name,
+                                                              save=save)
                     third_layer_firmware_file_list = extract_third_layer(firmware_file_list,
                                                                          temp_dir_path,
                                                                          extracted_archive_dir_path,
-                                                                         partition_name)
+                                                                         partition_name,
+                                                                         save=save)
                     partition_firmware_files.extend(firmware_file_list)
                     partition_firmware_files.extend(third_layer_firmware_file_list)
                     if len(firmware_file_list) > 0:
@@ -739,28 +865,44 @@ def store_firmware_object(store_filename, original_filename, firmware_store_path
 
 def add_app_firmware_references(firmware, android_app_list):
     """
-    Adds the firmware reference to the app.
+    Adds the firmware reference to the app using bulk_write.
 
     :param firmware: class:'AndroidFirmware'
     :param android_app_list: list - class:'AndroidApp'
 
     """
+    if not android_app_list:
+        return
+    from pymongo import UpdateOne
+    bulk_ops = []
     for app in android_app_list:
         app.firmware_id_reference = firmware
-        app.save()
+        bulk_ops.append(
+            UpdateOne({"_id": app.id}, {"$set": {"firmware_id_reference": firmware.id}})
+        )
+    for i in range(0, len(bulk_ops), 1000):
+        AndroidApp._get_collection().bulk_write(bulk_ops[i:i + 1000], ordered=False)
 
 
 def add_build_prop_references(firmware, build_prop_file_list):
     """
-    Adds the firmware reference to the build prop files.
+    Adds the firmware reference to the build prop files using bulk_write.
 
     :param firmware: class:'AndroidFirmware'
     :param build_prop_file_list: list - class:'BuildPropFile'
 
     """
+    if not build_prop_file_list:
+        return
+    from pymongo import UpdateOne
+    bulk_ops = []
     for build_prop_file in build_prop_file_list:
         build_prop_file.firmware_id_reference = firmware.id
-        build_prop_file.save()
+        bulk_ops.append(
+            UpdateOne({"_id": build_prop_file.id}, {"$set": {"firmware_id_reference": firmware.id}})
+        )
+    for i in range(0, len(bulk_ops), 1000):
+        BuildPropFile._get_collection().bulk_write(bulk_ops[i:i + 1000], ordered=False)
 
 
 def extract_build_prop(firmware_file_list, mount_path):

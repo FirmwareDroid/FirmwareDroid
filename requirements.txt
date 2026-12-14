@@ -26,3 +26,7 @@ log4mongo~=1.8.1
 #Setup Dependencies
 jinja2~=3.1.6
 cryptography~=50.0.1
+
+##############################
+# File Type Verification
+magika~=1.0.3

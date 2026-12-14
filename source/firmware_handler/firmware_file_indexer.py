@@ -3,37 +3,123 @@
 # See the file 'LICENSE' for copying permission.
 import logging
 import os
+import stat
 from multiprocessing import Lock
+from bson import ObjectId
 from model import FirmwareFile, FirmwareFileSet
 from hashing import md5_from_file
 from utils.file_utils.file_util import get_file_libmagic
 
 lock = Lock()
 FIRMWARE_FILE_SET_CHUNK_SIZE = 1000
+FIRMWARE_FILE_INSERT_BATCH_SIZE = 1000
 
 
-def create_firmware_file_list(scan_directory, partition_name):
+def create_firmware_file_list(scan_directory, partition_name, relative_root=None, save=True):
     """
-    Creates a list of firmware files from the given directory.
+    Creates a list of firmware files from the given directory using os.scandir
+    and batched database inserts.
 
+    :param scan_directory: str - path to the directory to scan.
     :param partition_name: str - name of the partition.
-    :param scan_directory: str - path to the directory to scan
+    :param relative_root: str | None - base directory for computing relative_path.
+                          Defaults to scan_directory.
+    :param save: bool - if True, batch-inserts created FirmwareFile documents into MongoDB.
     :return: list(class:'FirmwareFile')
 
     """
+    scan_directory = os.path.realpath(os.path.abspath(scan_directory))
+    base_root = os.path.realpath(os.path.abspath(relative_root)) if relative_root else scan_directory
+    base_root_stripped = base_root.rstrip(os.sep)
+
     result_firmware_file_list = []
-    for root, dir_list, file_list in os.walk(scan_directory, followlinks=False):
-        result_firmware_file_list = process_directories(dir_list,
-                                                        root,
-                                                        scan_directory,
-                                                        partition_name,
-                                                        result_firmware_file_list)
-        result_firmware_file_list = process_files(file_list,
-                                                  root,
-                                                  scan_directory,
-                                                  partition_name,
-                                                  result_firmware_file_list)
+    dir_stack = [scan_directory]
+
+    while dir_stack:
+        current_dir = dir_stack.pop()
+        parent_name = get_parent_name(current_dir, base_root)
+        rel_dir = current_dir[len(base_root_stripped):] if current_dir.startswith(base_root_stripped) else ""
+
+        try:
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            dir_stack.append(entry.path)
+                            relative_dir_path = os.path.join(rel_dir, entry.name) if rel_dir else entry.name
+                            firmware_file = create_firmware_file(
+                                name=entry.name,
+                                parent_name=parent_name,
+                                is_directory=True,
+                                relative_file_path=relative_dir_path,
+                                absolute_store_path=normalize_file_path(entry.path),
+                                partition_name=partition_name,
+                                md5=None,
+                                is_symlink=False,
+                                save=False,
+                            )
+                            result_firmware_file_list.append(firmware_file)
+                        elif entry.is_file(follow_symlinks=False):
+                            stat_info = entry.stat(follow_symlinks=False)
+                            md5_file = md5_from_file(entry.path)
+                            relative_file_path = os.path.join(rel_dir, entry.name) if rel_dir else entry.name
+                            posix_meta = {
+                                "mode_octal": oct(stat.S_IMODE(stat_info.st_mode)),
+                                "is_suid": bool(stat_info.st_mode & stat.S_ISUID),
+                                "is_sgid": bool(stat_info.st_mode & stat.S_ISGID),
+                                "is_world_writable": bool(stat_info.st_mode & stat.S_IWOTH),
+                                "uid": stat_info.st_uid,
+                                "gid": stat_info.st_gid,
+                            }
+                            firmware_file = create_firmware_file(
+                                name=entry.name,
+                                parent_name=parent_name,
+                                is_directory=False,
+                                file_size_bytes=stat_info.st_size,
+                                relative_file_path=relative_file_path,
+                                absolute_store_path=normalize_file_path(entry.path),
+                                partition_name=partition_name,
+                                meta_dict={
+                                    "libmagic": get_file_libmagic(entry.path),
+                                    "posix": posix_meta,
+                                },
+                                md5=md5_file,
+                                is_symlink=False,
+                                save=False,
+                            )
+                            result_firmware_file_list.append(firmware_file)
+                    except Exception as err:
+                        logging.warning(err)
+        except OSError as err:
+            logging.warning(f"Failed to scan directory {current_dir}: {err}")
+
+    if save and result_firmware_file_list:
+        bulk_insert_firmware_files(result_firmware_file_list)
+
     return result_firmware_file_list
+
+
+def bulk_insert_firmware_files(firmware_file_list, batch_size=FIRMWARE_FILE_INSERT_BATCH_SIZE):
+    """
+    Batch-inserts unsaved FirmwareFile documents into MongoDB using insert_many.
+
+    :param firmware_file_list: list(class:'FirmwareFile')
+    :param batch_size: int - number of documents per insert_many batch.
+    """
+    collection = FirmwareFile._get_collection()
+    for i in range(0, len(firmware_file_list), batch_size):
+        batch = firmware_file_list[i:i + batch_size]
+        docs = []
+        for fw_file in batch:
+            if not fw_file.id:
+                fw_file.id = ObjectId()
+            mongo_doc = fw_file.to_mongo()
+            mongo_doc["_id"] = fw_file.id
+            docs.append(mongo_doc)
+        if docs:
+            collection.insert_many(docs, ordered=False)
+            for fw_file in batch:
+                fw_file._created = False
 
 
 def normalize_file_path(file_path):
@@ -146,9 +232,11 @@ def create_firmware_file(name,
                          partition_name,
                          md5,
                          file_size_bytes=None,
-                         meta_dict=None):
+                         meta_dict=None,
+                         is_symlink=None,
+                         save=True):
     """
-    Creates a class:'FirmwareFile' document. Does not save the document to the database.
+    Creates a class:'FirmwareFile' document.
 
     :param absolute_store_path: str - absolute path to the file.
     :param meta_dict: dict - metadata for the file.
@@ -159,23 +247,30 @@ def create_firmware_file(name,
     :param is_directory: bool - true if it is a directory
     :param relative_file_path: str - relative path within the firmware
     :param md5: str - md5 digest of the file.
+    :param is_symlink: bool | None - whether the path is a symlink.
+    :param save: bool - whether to save immediately to MongoDB.
 
     :return: class:'FirmwareFile' - instance of FirmwareFile
 
     """
     if meta_dict is None:
         meta_dict = {}
-    is_link = os.path.islink(absolute_store_path)
-    return FirmwareFile(name=name,
-                        parent_dir=parent_name,
-                        is_directory=is_directory,
-                        is_symlink=is_link,
-                        file_size_bytes=file_size_bytes,
-                        absolute_store_path=absolute_store_path,
-                        relative_path=relative_file_path,
-                        partition_name=partition_name,
-                        meta_dict=meta_dict,
-                        md5=md5).save()
+    if is_symlink is None:
+        is_symlink = os.path.islink(absolute_store_path)
+    fw_file = FirmwareFile(name=name,
+                           parent_dir=parent_name,
+                           is_directory=is_directory,
+                           is_symlink=is_symlink,
+                           file_size_bytes=file_size_bytes,
+                           absolute_store_path=absolute_store_path,
+                           relative_path=relative_file_path,
+                           partition_name=partition_name,
+                           meta_dict=meta_dict,
+                           md5=md5)
+    if save:
+        return fw_file.save()
+    fw_file.id = ObjectId()
+    return fw_file
 
 
 def add_firmware_file_references(firmware, firmware_file_list):
@@ -190,28 +285,40 @@ def add_firmware_file_references(firmware, firmware_file_list):
         logging.debug(f"Add file references for: {firmware.id}")
         from pymongo import UpdateOne
         firmware_file_ids = []
+        unsaved_files = []
         bulk_ops = []
         for firmware_file in firmware_file_list:
             firmware_file.firmware_id_reference = firmware.id
-            firmware_file_ids.append(firmware_file.id)
-            bulk_ops.append(
-                UpdateOne(
-                    {"_id": firmware_file.id},
-                    {
-                        "$set": {
-                            "firmware_id_reference": firmware.id,
-                            "is_on_disk": getattr(firmware_file, "is_on_disk", False) is True,
-                            "absolute_store_path": firmware_file.absolute_store_path,
+            is_on_disk = getattr(firmware_file, "is_on_disk", False) is True
+            firmware_file.is_on_disk = is_on_disk
+            if getattr(firmware_file, "_created", True):
+                if not firmware_file.id:
+                    firmware_file.id = ObjectId()
+                firmware_file_ids.append(firmware_file.id)
+                unsaved_files.append(firmware_file)
+            else:
+                firmware_file_ids.append(firmware_file.id)
+                bulk_ops.append(
+                    UpdateOne(
+                        {"_id": firmware_file.id},
+                        {
+                            "$set": {
+                                "firmware_id_reference": firmware.id,
+                                "is_on_disk": is_on_disk,
+                                "absolute_store_path": firmware_file.absolute_store_path,
+                            }
                         }
-                    }
+                    )
                 )
-            )
-            if len(bulk_ops) >= 1000:
-                try:
-                    FirmwareFile._get_collection().bulk_write(bulk_ops, ordered=False)
-                except Exception as e:
-                    logging.warning(f"bulk_write failed during add_firmware_file_references: {e}")
-                bulk_ops = []
+                if len(bulk_ops) >= FIRMWARE_FILE_INSERT_BATCH_SIZE:
+                    try:
+                        FirmwareFile._get_collection().bulk_write(bulk_ops, ordered=False)
+                    except Exception as e:
+                        logging.warning(f"bulk_write failed during add_firmware_file_references: {e}")
+                    bulk_ops = []
+
+        if unsaved_files:
+            bulk_insert_firmware_files(unsaved_files)
 
         if bulk_ops:
             try:
@@ -219,11 +326,21 @@ def add_firmware_file_references(firmware, firmware_file_list):
             except Exception as e:
                 logging.warning(f"bulk_write failed during add_firmware_file_references: {e}")
 
+        firmware_file_set_docs = []
         firmware_file_set_list = []
         for i in range(0, len(firmware_file_ids), FIRMWARE_FILE_SET_CHUNK_SIZE):
-            firmware_file_set = FirmwareFileSet(firmware_id_reference=firmware.id,
-                                                firmware_file_id_list=firmware_file_ids[i:i + FIRMWARE_FILE_SET_CHUNK_SIZE]).save()
-            firmware_file_set_list.append(firmware_file_set.id)
+            fs_id = ObjectId()
+            firmware_file_set = FirmwareFileSet(
+                id=fs_id,
+                firmware_id_reference=firmware.id,
+                firmware_file_id_list=firmware_file_ids[i:i + FIRMWARE_FILE_SET_CHUNK_SIZE],
+            )
+            mongo_doc = firmware_file_set.to_mongo()
+            mongo_doc["_id"] = fs_id
+            firmware_file_set_docs.append(mongo_doc)
+            firmware_file_set_list.append(fs_id)
+        if firmware_file_set_docs:
+            FirmwareFileSet._get_collection().insert_many(firmware_file_set_docs, ordered=False)
         firmware.firmware_file_set_list = firmware_file_set_list
         firmware.has_file_index = True
         firmware.save()

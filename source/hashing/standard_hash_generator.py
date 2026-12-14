@@ -6,16 +6,24 @@ import hashlib
 
 def create_checksums_from_file(source):
     """
-    Creates md5, sha1, sha256 checksum from file
+    Creates md5, sha1, sha256 checksum from file in a single streaming pass.
 
-    :param source:
-    :return: md5, sha1, sha256
+    :param source: str - path to the file.
+    :return: tuple(str, str, str) - (md5, sha1, sha256)
 
     """
-    md5 = md5_from_file(source)
-    sha1 = sha1_from_file(source)
-    sha256 = sha256_from_file(source)
-    return md5, sha1, sha256
+    md5_hasher = hashlib.md5()
+    sha1_hasher = hashlib.sha1()
+    sha256_hasher = hashlib.sha256()
+    buffer = bytearray(256 * 1024)
+    mv = memoryview(buffer)
+    with open(source, 'rb', buffering=0) as f:
+        for n in iter(lambda: f.readinto(mv), 0):
+            chunk = mv[:n]
+            md5_hasher.update(chunk)
+            sha1_hasher.update(chunk)
+            sha256_hasher.update(chunk)
+    return md5_hasher.hexdigest(), sha1_hasher.hexdigest(), sha256_hasher.hexdigest()
 
 
 def sha256_from_file(filepath):

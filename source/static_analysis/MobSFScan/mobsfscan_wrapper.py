@@ -4,7 +4,7 @@ import tempfile
 import traceback
 import signal
 from context.context_creator import create_log_context, create_db_context, setup_apk_scanner_logger
-from decompiler.jadx_wrapper import decompile_with_jadx
+from decompiler.jadx_wrapper import decompile_apk
 from model import AndroidApp, MobSFScanReport
 from model.Interfaces.ScanJob import ScanJob
 from model.StoreSetting import get_active_store_by_index
@@ -56,9 +56,9 @@ def process_android_app(android_app):
     store_setting = get_active_store_by_index(0)
     store_paths = store_setting.get_store_paths()
     with tempfile.TemporaryDirectory(dir=store_paths["FIRMWARE_FOLDER_CACHE"]) as temp_dir:
-        is_success = decompile_with_jadx(android_app.absolute_store_path, temp_dir)
+        is_success = decompile_apk(android_app.absolute_store_path, temp_dir)
         if not is_success:
-            raise RuntimeError("Could not extract apk file with jadx.")
+            raise RuntimeError("Could not extract apk file with ASC or jadx.")
         DB_LOGGER.info(f"Mobsfscan now scanning: {android_app.filename} {android_app.id}.")
         try:
             # Ensure the virtualenv bin directory is in PATH for semgrep / libsast invocation

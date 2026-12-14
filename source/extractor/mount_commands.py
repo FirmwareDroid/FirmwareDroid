@@ -6,7 +6,7 @@ import tempfile
 
 def copy_files_and_unmount(source_file_path, destination_dir):
     is_success = False
-    with tempfile.TemporaryDirectory(dir=destination_dir) as mount_point:
+    with tempfile.TemporaryDirectory(prefix="fmd_mount_") as mount_point:
         logging.info(f"Mount file: {source_file_path}")
         logging.info(f"Mount point: {mount_point}")
         logging.info(f"Mount copy destination directory: {destination_dir}")
@@ -19,7 +19,7 @@ def copy_files_and_unmount(source_file_path, destination_dir):
                    mount_point,
                    extract_dir]
             logging.info(f"Run command: {cmd}")
-            process = subprocess.run(cmd, capture_output=True, check=True)
+            process = subprocess.run(cmd, capture_output=True, check=True, timeout=1800)
             logging.info(f"stdout: {process.stdout}")
 
             process.check_returncode()
@@ -28,9 +28,9 @@ def copy_files_and_unmount(source_file_path, destination_dir):
                 logging.info(f"Successfully copied files from {source_file_path} to {extract_dir}")
             else:
                 logging.error(f"Error while copying files from {source_file_path} to {extract_dir}")
-                logging.warning(f"stderr: {process.stderr.decode('utf-8')}")
+                logging.warning(f"stderr: {process.stderr.decode('utf-8', errors='replace')}")
         except subprocess.CalledProcessError as e:
-            logging.warning(f"Output: {e.cmd} {e}")
+            logging.warning(f"Mount command failed: {e.cmd} {e} stderr={getattr(e, 'stderr', b'')}")
 
     return is_success
 

@@ -4,10 +4,12 @@
 import logging
 import tempfile
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from queue import Empty
 from threading import Thread
-from hashing.tlsh.tlsh_hasher import create_tlsh_hash
-from model import AndroidFirmware, FirmwareFileSet
+from bson import ObjectId
+from hashing.tlsh.tlsh_hasher import create_tlsh_hash, get_tlsh_digest_from_file
+from model import AndroidFirmware, FirmwareFile, FirmwareFileSet, TlshHash
 from firmware_handler.firmware_file_exporter import extract_firmware
 from context.context_creator import create_db_context, create_log_context, create_multithread_log_context
 from model.StoreSetting import get_active_store_by_index
@@ -149,13 +151,47 @@ def add_fuzzy_hashes_by_firmware_file_sets(firmware_file_set_list):
 
 def add_fuzzy_hashes(firmware_file_list):
     """
-    Creates fuzzy hashes for the given firmware files and stored them in the database.
+    Creates fuzzy hashes in parallel for the given firmware files and bulk-inserts them into the database.
     """
-    for firmware_file in firmware_file_list:
-        if not firmware_file.is_directory:
-            logging.info(f"Creating fuzzy hashes for: {firmware_file.absolute_store_path}")
+    target_files = [
+        fw_file for fw_file in firmware_file_list
+        if not fw_file.is_directory and getattr(fw_file, "absolute_store_path", None)
+    ]
+    if not target_files:
+        return
+
+    def _compute_digest(fw_file):
+        return fw_file, get_tlsh_digest_from_file(fw_file.absolute_store_path)
+
+    tlsh_docs = []
+    fw_update_ops = []
+    from pymongo import UpdateOne
+
+    with ThreadPoolExecutor(max_workers=NUMBER_OF_FUZZY_HASH_THREADS) as executor:
+        futures = [executor.submit(_compute_digest, fw_file) for fw_file in target_files]
+        for future in as_completed(futures):
             try:
-                create_tlsh_hash(firmware_file)
-                #create_ssdeep_hash(firmware_file)
+                fw_file, digest = future.result()
+                tlsh_id = ObjectId()
+                tlsh_hash = TlshHash(
+                    id=tlsh_id,
+                    firmware_id_reference=fw_file.firmware_id_reference,
+                    firmware_file_reference=fw_file.id,
+                    filename=fw_file.name,
+                    digest=digest,
+                )
+                mongo_doc = tlsh_hash.to_mongo()
+                mongo_doc["_id"] = tlsh_id
+                tlsh_docs.append(mongo_doc)
+                fw_file.tlsh_reference = tlsh_id
+                if not getattr(fw_file, "_created", True):
+                    fw_update_ops.append(
+                        UpdateOne({"_id": fw_file.id}, {"$set": {"tlsh_reference": tlsh_id}})
+                    )
             except Exception as err:
                 logging.error(err)
+
+    for i in range(0, len(tlsh_docs), FIRMWARE_FILE_SET_CHUNK_SIZE):
+        TlshHash._get_collection().insert_many(tlsh_docs[i:i + FIRMWARE_FILE_SET_CHUNK_SIZE], ordered=False)
+    for i in range(0, len(fw_update_ops), FIRMWARE_FILE_SET_CHUNK_SIZE):
+        FirmwareFile._get_collection().bulk_write(fw_update_ops[i:i + FIRMWARE_FILE_SET_CHUNK_SIZE], ordered=False)

@@ -52,9 +52,11 @@ def get_tlsh_digest_from_file(filepath):
     """
     import tlsh
     h3 = tlsh.Tlsh()
-    with open(filepath, 'rb') as f:
-        for buf in iter(lambda: f.read(512), b''):
-            h3.update(buf)
+    buffer = bytearray(64 * 1024)
+    mv = memoryview(buffer)
+    with open(filepath, 'rb', buffering=0) as f:
+        for n in iter(lambda: f.readinto(mv), 0):
+            h3.update(mv[:n])
         h3.final()
     return h3.hexdigest()
 

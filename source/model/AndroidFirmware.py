@@ -41,6 +41,12 @@ class AndroidFirmware(Document):
     version_detected = IntField(required=False, default=0)
     os_vendor = StringField(max_length=512, required=True, default="Unknown")
     partition_info_dict = DictField(required=False, default={})
+    security_report_id_list = ListField(
+        LazyReferenceField('FirmwareSecurityReport', reverse_delete_rule=DO_NOTHING),
+        required=False,
+        default=list,
+    )
+    security_posture_summary = DictField(required=False, default={})
 
     def get_store_setting(self):
         from .StoreSetting import StoreSetting

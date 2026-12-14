@@ -2,9 +2,11 @@
 
 
 import os
+import tempfile
 import uuid
 import logging
 import re
+from pathlib import Path
 from django.utils.text import get_valid_filename
 from rest_framework.viewsets import ViewSet
 from rest_framework.decorators import action
@@ -13,6 +15,7 @@ from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from model.StoreSetting import get_active_store_by_index
 from django.conf import settings
+from file_upload.file_type_validator import FileTypeValidationError, validate_uploaded_file_type
 
 ALLOWED_EXTENSIONS = [".zip", ".tar", ".gz", ".bz2", ".md5", ".lz4", ".tgz", ".rar", ".7z", ".lzma", ".xz", ".ozip",
                       ".apk"]
@@ -89,6 +92,11 @@ class FileUploadView(ViewSet):
                     {'error': 'APK files must be uploaded with type "apk".'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+            if file_type == 'apk' and not safe_filename.lower().endswith('.apk'):
+                return Response(
+                    {'error': 'Uploads with type "apk" must have a ".apk" extension.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
             try:
                 store_setting = get_active_store_by_index(storage_index)
@@ -116,13 +124,41 @@ class FileUploadView(ViewSet):
 
             os.makedirs(upload_path, exist_ok=True)
 
+            resolved_upload_dir = Path(upload_path).resolve()
             file_path = os.path.join(upload_path, safe_filename)
+            if not Path(file_path).resolve().is_relative_to(resolved_upload_dir):
+                return Response(
+                    {'error': 'Invalid filename.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
+            tmp_path = None
             try:
-                with open(file_path, 'wb') as destination:
+                with tempfile.NamedTemporaryFile(
+                    dir=upload_path,
+                    prefix=".upload_",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = tmp_file.name
                     for chunk in file.chunks():
-                        destination.write(chunk)
-                os.chmod(file_path, 0o600)  # Restrict file permissions
+                        tmp_file.write(chunk)
+
+                detected_type = validate_uploaded_file_type(
+                    Path(tmp_path),
+                    file_extension,
+                    file_type,
+                )
+                os.chmod(tmp_path, 0o600)  # Restrict file permissions
+                os.replace(tmp_path, file_path)
+                tmp_path = None
+            except FileTypeValidationError as e:
+                logging.warning(
+                    f"Rejected uploaded file '{safe_filename}' (type={file_type}): {e}"
+                )
+                return Response(
+                    {'error': str(e)},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             except IOError as e:
                 logging.error(f"Error writing file {file_path}: {e}")
                 if settings.DEBUG:
@@ -132,8 +168,14 @@ class FileUploadView(ViewSet):
                     )
                 else:
                     return Response({'error': 'Failed to save file'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError as cleanup_err:
+                        logging.warning(f"Failed to clean up temp file {tmp_path}: {cleanup_err}")
 
-            logging.info(f"File uploaded: {safe_filename} to {file_path}")
+            logging.info(f"File uploaded: {safe_filename} (verified={detected_type}) to {file_path}")
 
             return Response({
                 'success': True,

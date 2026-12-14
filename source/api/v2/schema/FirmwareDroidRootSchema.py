@@ -41,6 +41,10 @@ from api.v2.schema.TlshHashSchema import TlshHashQuery
 from api.v2.schema.AppCertificateSchema import AppCertificateQuery
 from api.v2.schema.AecsJobSchema import AecsJobMutation, AecsJobQuery
 from api.v2.schema.BuildPropFileSchema import BuildPropFileQuery
+from api.v2.schema.FirmwareSecurityReportSchema import (
+    FirmwareSecurityReportMutation,
+    FirmwareSecurityReportQuery,
+)
 from api.v2.schema.AndroGuardSchema import AndroGuardReportQuery
 from api.v2.schema.ApkScannerReportSchema import ApkScannerReportQuery
 
@@ -82,6 +86,7 @@ class Query(WebclientSettingQuery,
             TrueseeingReportQuery,
             TruffleHogReportQuery,
             ApkScannerLogQuery,
+            FirmwareSecurityReportQuery,
             graphene.ObjectType):
     debug = graphene.Field(DjangoDebug, name='_debug')
     token_auth = graphql_jwt.ObtainJSONWebToken.Field()
@@ -95,6 +100,7 @@ class Mutation(AndroidAppMutation,
                FirmwareFileMutation,
                VirusTotalMutation,
                FirmwareImporterSettingMutation,
+               FirmwareSecurityReportMutation,
                graphene.ObjectType):
     debug = graphene.Field(DjangoDebug, name='_debug')
     delete_token_cookie = FMDDeleteJSONWebTokenCookie.Field()

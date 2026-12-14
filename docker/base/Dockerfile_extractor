@@ -14,6 +14,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends libfontconfig1-
 RUN cargo install --root /out binwalk
 
 ########################################################
+# Multi-stage builder for f2fs-extractor               #
+# Compiles f2fs-extractor and discards Go toolchain    #
+########################################################
+FROM golang:1.25-bookworm AS f2fs-extractor-builder
+RUN git clone https://github.com/Sushrut1101/f2fs-extractor.git /src/f2fs-extractor && \
+    cd /src/f2fs-extractor && \
+    git checkout 8fce08d1e9d7b29de4340042b885e10bc3bd49ec && \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/f2fs-extractor .
+
+########################################################
 # Extractor Worker Runtime Stage                       #
 ########################################################
 FROM ${REGISTRY}/${IMAGE_NAME}-base:latest AS extractor-worker
@@ -25,9 +35,9 @@ USER root
 RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        android-sdk-libsparse-utils liblzo2-2 fuse brotli libmagic1 \
-        exfat-fuse e2fsprogs f2fs-tools dosfstools erofs-utils wget xxd sudo file \
-        p7zip-full unar zlib1g lzop lziprecover libhyperscan5 zstd lz4 libfontconfig1; \
+        android-sdk-libsparse-utils liblzo2-2 fuse fuse2fs brotli libmagic1 \
+        exfat-fuse e2fsprogs f2fs-tools dosfstools erofs-utils squashfs-tools wget xxd sudo file \
+        7zip p7zip-full unar zlib1g lzop lziprecover libhyperscan5 zstd lz4 libfontconfig1; \
     apt-get clean; rm -rf /var/lib/apt/lists/*
 
 #####################################
@@ -37,9 +47,10 @@ RUN echo "www ALL=(ALL) NOPASSWD: /var/www/source/extractor/mount_copy.sh * * *,
 RUN chmod +x /var/www/source/extractor/mount_copy.sh
 
 #####################################
-# Install binwalk from build stage  #
+# Install binwalk & f2fs-extractor  #
 #####################################
 COPY --from=binwalk-builder /out/bin/binwalk /usr/local/bin/binwalk
+COPY --from=f2fs-extractor-builder /out/f2fs-extractor /usr/local/bin/f2fs-extractor
 
 #####################################
 # Install payload dumpers           #

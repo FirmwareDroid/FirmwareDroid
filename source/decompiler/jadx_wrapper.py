@@ -26,7 +26,7 @@ def check_apk_path(apk_path):
     :return: bool - True if the apk path is valid, False otherwise.
 
     """
-    if not os.path.exists(apk_path) and not os.path.isfile(apk_path) and not apk_path.endswith(".apk"):
+    if not os.path.exists(apk_path) or not os.path.isfile(apk_path) or not apk_path.endswith(".apk"):
         logging.error(f"APK file not found at: {apk_path}")
         return False
     return True
@@ -41,7 +41,7 @@ def check_destination_dir(destination_dir):
     :return: bool - True if the destination directory is valid, False otherwise.
 
     """
-    if not os.path.exists(destination_dir) and not os.path.isdir(destination_dir):
+    if not os.path.exists(destination_dir) or not os.path.isdir(destination_dir):
         logging.error(f"Destination directory not found at: {destination_dir}")
         return False
     return True
@@ -58,15 +58,14 @@ def decompile_with_jadx(apk_path, destination_dir):
 
     """
     is_successful = False
-    jadx_path = os.getenv("JADX")
-    jadx_path = os.path.join(jadx_path, "jadx")
-    jadx_path = os.path.abspath(jadx_path)
     if (check_jadx_env() is False
             or check_apk_path(apk_path) is False
             or check_destination_dir(destination_dir) is False):
         logging.error("Decompilation with jadx failed. Could not check the environment variables or the paths.")
         return is_successful
 
+    jadx_dir = os.getenv("JADX")
+    jadx_path = os.path.abspath(os.path.join(jadx_dir, "jadx"))
     cmd = [jadx_path, "-d", destination_dir, apk_path]
     logging.info(f"Decompiling {apk_path} with jadx.")
     try:
@@ -75,3 +74,19 @@ def decompile_with_jadx(apk_path, destination_dir):
     except subprocess.CalledProcessError as err:
         logging.error(f"Jadx could not decompile {apk_path}. Error: {err}")
     return is_successful
+
+
+def decompile_apk(apk_path, destination_dir):
+    """
+    Decompile an Android APK using ASC (droidasc) as primary decompiler,
+    falling back to jadx if ASC fails or is unavailable.
+
+    :param apk_path: str - path to the apk file.
+    :param destination_dir: str - path to the destination directory.
+    :return: bool - True if decompilation succeeded, False otherwise.
+    """
+    from decompiler.asc_wrapper import decompile_with_asc
+    if decompile_with_asc(apk_path, destination_dir):
+        return True
+    logging.warning(f"ASC decompilation failed for {apk_path}; falling back to jadx.")
+    return decompile_with_jadx(apk_path, destination_dir)

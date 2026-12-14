@@ -50,4 +50,5 @@ from .ApkScannerReport import ApkScannerReport
 from .ApkScannerLog import ApkScannerLog
 from .TruffleHogReport import TruffleHogReport
 from .FirmwareFileSet import FirmwareFileSet
+from .FirmwareSecurityReport import FirmwareSecurityFinding, FirmwareSecurityReport
 from . import *

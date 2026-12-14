@@ -24,13 +24,8 @@ def extract_zip(zip_file_path, destination_dir):
     try:
         with zipfile.ZipFile(zip_file_path, 'r') as zip_ref:
             zip_ref.extractall(destination_dir)
-
-        with zipfile.ZipFile(zip_file_path, 'r') as zip_ref:
-            extracted_files = zip_ref.namelist()
-            for file in extracted_files:
-                if not os.path.exists(os.path.join(destination_dir, file)):
-                    raise Exception(f"Zip Extractor: File {file} was not extracted from {zip_file_path}")
-        logging.info(f"Zip Extractor: Extracted {len(extracted_files)} files from {zip_file_path} to {destination_dir}")
+            extracted_count = len(zip_ref.infolist())
+        logging.info(f"Zip Extractor: Extracted {extracted_count} entries from {zip_file_path} to {destination_dir}")
     except Exception as e:
         is_success = False
         logging.warning(str(e))
