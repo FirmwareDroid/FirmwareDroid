@@ -1,10 +1,16 @@
 import logging
 import os
 import subprocess
+import tempfile
 import threading
 import time
 
 UNBLOB_SEMAPHORE = threading.Semaphore(10)
+
+# unblob restricts its worker processes (Landlock) to write only to the extraction directory and
+# /dev/shm. Its log file must therefore live in /dev/shm: with the default (unblob.log in the cwd)
+# the workers crash with PermissionError and the unblob parent process waits for them forever.
+UNBLOB_LOG_DIR_PREFERRED = "/dev/shm"
 
 SKIP_EXTENSION_DEFAULT = [".apk", ".apex", ".capex", ".dex", ".odex", ".oat", ".so", ".jar", ".class", ".java", ".png",
                           ".jpg", ".jpeg",
@@ -18,15 +24,38 @@ SKIP_EXTENSION_DEFAULT = [".apk", ".apex", ".capex", ".dex", ".odex", ".oat", ".
                           ".pem", ".pk8", ".url", ".elf32", ".elf64", "._lost+found", ".art"]
 
 
-def remove_unblob_log():
+def create_unblob_log_file() -> str:
     """
-    Remove the unblob log file.
+    Create an empty, uniquely named log file for one unblob run.
+
+    Uses /dev/shm when it is a writable directory (Linux, required by unblob's sandbox), otherwise
+    the system temp directory (e.g. macOS, where unblob applies no Landlock rules).
+    Kept outside the extraction directory so the log is never indexed as a firmware file.
+
+    :return: str - absolute path of the log file. The caller must delete it.
     """
+    log_dir = UNBLOB_LOG_DIR_PREFERRED
+    if not (os.path.isdir(log_dir) and os.access(log_dir, os.W_OK)):
+        log_dir = tempfile.gettempdir()
+    file_descriptor, log_path = tempfile.mkstemp(prefix="fmd_unblob_", suffix=".log", dir=log_dir)
+    os.close(file_descriptor)
+    return log_path
+
+
+def remove_unblob_log(log_path):
+    """
+    Remove the log file of one unblob run.
+
+    :param log_path: str - path returned by create_unblob_log_file, or None.
+    """
+    if not log_path:
+        return
     try:
-        if os.path.exists("unblob.log"):
-            os.remove("unblob.log")
-    except Exception as err:
-        logging.warning(err)
+        os.remove(log_path)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        logging.warning(f"Could not remove unblob log {log_path}: {err}")
 
 
 def unblob_extract(compressed_file_path,
@@ -51,6 +80,7 @@ def unblob_extract(compressed_file_path,
     """
     is_success = True
     response = None
+    log_path = None
     try:
         UNBLOB_SEMAPHORE.acquire()
 
@@ -74,7 +104,9 @@ def unblob_extract(compressed_file_path,
             return True
         logging.info(f"Unblob {input_file} to {output_dir}")
         #time_now = time.time()
+        log_path = create_unblob_log_file()
         command_array = ["unblob",
+                         "--log", log_path,
                          "-e", output_dir,
                          "-d", str(depth),  # Recursion depth
                          "-p", str(worker_count),  # Number of workers
@@ -99,5 +131,5 @@ def unblob_extract(compressed_file_path,
         is_success = False
     finally:
         UNBLOB_SEMAPHORE.release()
-        remove_unblob_log()
+        remove_unblob_log(log_path)
     return is_success

@@ -292,9 +292,8 @@ def _process_single_partition(partition_name,
                         )
                 except Exception as e:
                     logging.error(f"Partition storing error for {partition_store_path} - {partition_name} with error: {e}")
-
-    else:
-        partition_security_results = {}
+        else:
+            partition_security_results = {}
 
     partition_info = {
         "is_import_success": is_successful,

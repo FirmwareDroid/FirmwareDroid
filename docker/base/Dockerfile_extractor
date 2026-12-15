@@ -60,9 +60,13 @@ RUN git clone --depth 1 https://github.com/vm03/payload_dumper.git /opt/firmware
     python -m venv /opt/firmwaredroid/payload_dumper/venv && \
     /opt/firmwaredroid/payload_dumper/venv/bin/pip install --no-cache-dir -r /opt/firmwaredroid/payload_dumper/requirements.txt
 
+# >= 2.x is required for Android 15+ payloads (REPLACE_ZSTD operations); 1.2.2 silently wrote no images.
+ARG PAYLOAD_DUMPER_GO_VERSION=2.1.0
+ARG PAYLOAD_DUMPER_GO_SHA256=bbbb53a71955c69272afdef7bc7e83a1bb1770f453d0c21dcaf61a3ba0463c11
 RUN set -eux; \
     mkdir -p /opt/firmwaredroid/payload_dumper-go; \
-    wget -q https://github.com/ssut/payload-dumper-go/releases/download/1.2.2/payload-dumper-go_1.2.2_linux_amd64.tar.gz -O /tmp/payload-dumper-go.tar.gz; \
+    wget -q https://github.com/ssut/payload-dumper-go/releases/download/${PAYLOAD_DUMPER_GO_VERSION}/payload-dumper-go_${PAYLOAD_DUMPER_GO_VERSION}_linux_amd64.tar.gz -O /tmp/payload-dumper-go.tar.gz; \
+    echo "${PAYLOAD_DUMPER_GO_SHA256}  /tmp/payload-dumper-go.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/payload-dumper-go.tar.gz -C /opt/firmwaredroid/payload_dumper-go/; \
     rm -f /tmp/payload-dumper-go.tar.gz; \
     chmod +x /opt/firmwaredroid/payload_dumper-go/payload-dumper-go
