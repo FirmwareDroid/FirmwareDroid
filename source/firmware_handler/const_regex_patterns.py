@@ -10,34 +10,45 @@ Pattern lists should always start with the most fitting one and then get slowly 
 ##########################################################################################
 # Partitions that are in ext or sparse format.
 ##########################################################################################
+# Optional A/B slot suffix of partition images, e.g. "vendor_a.img" from an A/B super image.
+# If both slots exist, find_image_firmware_file uses slot a (see image_importer.prefer_slot_a).
+SLOT = "(_[ab])?"
+
 SYSTEM_IMG_PATTERN_LIST = [
-    "system[.]img(?!.*system_ext)(?!.*system_other)",
-    ".*system[.]img$(?!.*system_ext)(?!.*system_other)",
-    "^system[.].*[.]img$(?!.*system_ext)(?!.*system_other)",
-    "^system[.]img[.].*(?!.*system_ext)(?!.*system_other)",
+    f"system{SLOT}[.]img(?!.*system_ext)(?!.*system_other)",
+    f".*system{SLOT}[.]img$(?!.*system_ext)(?!.*system_other)",
+    f"^system{SLOT}[.].*[.]img$(?!.*system_ext)(?!.*system_other)",
+    f"^system{SLOT}[.]img[.].*(?!.*system_ext)(?!.*system_other)",
     ".*system.*img_sparsechunk$(?!.*system_ext)(?!.*system_other)",
     ".*system.*(img|rfs|img.ext4|ext4.img)$(?!.*system_ext)(?!.*system_other)"
 ]
 
-SUPER_IMG_PATTERN_LIST = ["super[.]img",
-                          ".*super[.]img$",
-                          "^super[.].*[.]img$",
-                          "^super[.]img[.].*",
+SUPER_IMG_PATTERN_LIST = [f"super{SLOT}[.]img",
+                          f".*super{SLOT}[.]img$",
+                          f"^super{SLOT}[.].*[.]img$",
+                          f"^super{SLOT}[.]img[.].*",
                           ".*super.*img_sparsechunk$",
-                          "super[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
+                          f"super{SLOT}[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
 
-SUPER_EMPTY_PATTERN_LIST = ["super_empty[.]img"]
-SYSTEM_OTHER_IMG_PATTERN_LIST = ["system_other[.]img", "system_other[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
-SYSTEM_EXT_IMG_PATTERN_LIST = ["system_ext[.]img", "system_ext[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
-VENDOR_IMG_PATTERN_LIST = ["vendor[.]img", "vendor[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
-OEM_IMG_PATTERN_LIST = ["oem[.]img", "oem[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
-ODM_IMG_PATTERN_LIST = ["odm[.]img", "odm[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
-USERDATA_IMG_PATTERN_LIST = ["userdata[.]img", "userdata[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
-PRODUCT_IMG_PATTERN_LIST = ["product[.]img", "product[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
-CUSTOM_EXT_IMG_PATTERN_LIST = ["^(?!system_ext[.]).*_ext[.](img|rfs|bin|img[.]ext4|ext4[.]img)$"]
-PVMFW_IMG_PATTERN_LIST = ["pvmfw[.]img", "pvmfw[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
-VBMETA_IMG_PATTERN_LIST = ["vbmeta[.]img", "vbmeta[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
-VBMETA_SYSTEM_IMG_PATTERN_LIST = ["vbmeta_system[.]img", "vbmeta_system[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
+SUPER_EMPTY_PATTERN_LIST = [f"super_empty{SLOT}[.]img"]
+
+
+def _slotted_image_patterns(partition):
+    """:return: list(str) - name patterns of a partition image, with optional A/B slot suffix."""
+    return [f"{partition}{SLOT}[.]img", f"{partition}{SLOT}[.]*(img|rfs|bin|img.ext4|ext4.img)$"]
+
+
+SYSTEM_OTHER_IMG_PATTERN_LIST = _slotted_image_patterns("system_other")
+SYSTEM_EXT_IMG_PATTERN_LIST = _slotted_image_patterns("system_ext")
+VENDOR_IMG_PATTERN_LIST = _slotted_image_patterns("vendor")
+OEM_IMG_PATTERN_LIST = _slotted_image_patterns("oem")
+ODM_IMG_PATTERN_LIST = _slotted_image_patterns("odm")
+USERDATA_IMG_PATTERN_LIST = _slotted_image_patterns("userdata")
+PRODUCT_IMG_PATTERN_LIST = _slotted_image_patterns("product")
+CUSTOM_EXT_IMG_PATTERN_LIST = [f"^(?!system_ext{SLOT}[.]).*_ext{SLOT}[.](img|rfs|bin|img[.]ext4|ext4[.]img)$"]
+PVMFW_IMG_PATTERN_LIST = _slotted_image_patterns("pvmfw")
+VBMETA_IMG_PATTERN_LIST = _slotted_image_patterns("vbmeta")
+VBMETA_SYSTEM_IMG_PATTERN_LIST = _slotted_image_patterns("vbmeta_system")
 
 EXT_IMAGE_PATTERNS_DICT = {"super": SUPER_IMG_PATTERN_LIST,
                            "system": SYSTEM_IMG_PATTERN_LIST,

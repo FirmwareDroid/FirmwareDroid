@@ -22,6 +22,8 @@ from android_app_importer.android_app_import import store_android_apps_from_firm
 from firmware_handler.build_prop_parser import BuildPropParser
 from hashing.standard_hash_generator import create_checksums_from_file, md5_from_file, sha1_from_file, sha256_from_file
 from extractor.expand_archives import extract_first_layer, extract_second_layer, extract_third_layer
+from extractor.sparsechunk_merger import (SparseChunkError, group_sparsechunks, merge_sparsechunks,
+                                          parse_sparsechunk_name, sparsechunk_group_key)
 from model.FirmwareImporterSetting import get_firmware_importer_setting
 from model.StoreSetting import get_active_store_by_index
 from utils.file_utils.file_util import get_filenames
@@ -788,30 +790,85 @@ def create_partition_firmware_files(archive_firmware_file_list,
             is_successful = True
         else:
             potential_image_files = find_image_firmware_file(archive_firmware_file_list, file_pattern_list, partition_name)
-            for image_firmware_file in potential_image_files:
-                try:
-                    logging.info(
-                        f"Extracting partition {partition_name} from {image_firmware_file.absolute_store_path}")
-                    firmware_file_list = extract_second_layer(image_firmware_file.absolute_store_path,
-                                                              temp_dir_path,
-                                                              extracted_archive_dir_path,
-                                                              partition_name,
-                                                              save=save)
-                    third_layer_firmware_file_list = extract_third_layer(firmware_file_list,
-                                                                         temp_dir_path,
-                                                                         extracted_archive_dir_path,
-                                                                         partition_name,
-                                                                         save=save)
-                    partition_firmware_files.extend(firmware_file_list)
-                    partition_firmware_files.extend(third_layer_firmware_file_list)
-                    if len(firmware_file_list) > 0:
+            image_paths, sparsechunk_groups = _split_sparsechunk_images(potential_image_files,
+                                                                        archive_firmware_file_list)
+            for image_path in image_paths:
+                if _extract_partition_image(image_path, temp_dir_path, extracted_archive_dir_path, partition_name,
+                                            save, partition_firmware_files):
+                    is_successful = True
+            for chunk_paths in sparsechunk_groups.values():
+                # Each chunk covers only part of the image: merge the whole set, never extract chunks alone.
+                with tempfile.TemporaryDirectory(dir=extracted_archive_dir_path,
+                                                 prefix="fmd_sparsechunk_") as merge_dir:
+                    image_name = parse_sparsechunk_name(os.path.basename(chunk_paths[0]))[0]
+                    try:
+                        merged_image_path = merge_sparsechunks(chunk_paths, os.path.join(merge_dir, image_name))
+                    except SparseChunkError as err:
+                        logging.error(f"Partition {partition_name}: cannot merge sparse chunks: {err}")
+                        continue
+                    if _extract_partition_image(merged_image_path, temp_dir_path, extracted_archive_dir_path,
+                                                partition_name, save, partition_firmware_files):
                         is_successful = True
-                    logging.info(f"Found {len(firmware_file_list)} files in {image_firmware_file.absolute_store_path}")
-                except (RuntimeError, ValueError) as err:
-                    logging.warning(err)
     except (RuntimeError, ValueError) as err:
         logging.warning(err)
     return partition_firmware_files, is_successful
+
+
+def _split_sparsechunk_images(potential_image_files, archive_firmware_file_list):
+    """
+    Separate ordinary image files from split sparse images (``<name>.img_sparsechunk.<n>``).
+
+    A chunk matched by a partition pattern stands for its whole set; the other chunks of the set
+    are taken from the archive file list, so a set is never extracted incompletely by accident.
+
+    :param potential_image_files: list(class:'FirmwareFile') - images matched for a partition.
+    :param archive_firmware_file_list: list(class:'FirmwareFile') - all top-level archive files.
+    :return: (list(str), dict(str, list(str))) - plain image paths, and chunk paths per split image.
+    """
+    archive_chunk_groups = group_sparsechunks(
+        firmware_file.absolute_store_path
+        for firmware_file in archive_firmware_file_list
+        if not firmware_file.is_directory
+    )
+    image_paths = []
+    sparsechunk_groups = {}
+    for image_firmware_file in potential_image_files:
+        image_path = image_firmware_file.absolute_store_path
+        group_key = sparsechunk_group_key(image_path)
+        if group_key is None:
+            image_paths.append(image_path)
+        elif group_key not in sparsechunk_groups:
+            sparsechunk_groups[group_key] = archive_chunk_groups.get(group_key, [image_path])
+    return image_paths, sparsechunk_groups
+
+
+def _extract_partition_image(image_path, temp_dir_path, extracted_archive_dir_path, partition_name, save,
+                             partition_firmware_files):
+    """
+    Extract one partition image (second and third layer) and append the indexed files.
+
+    :param partition_firmware_files: list(class:'FirmwareFile') - extended in place.
+    :return: bool - True if the image yielded at least one file.
+    """
+    try:
+        logging.info(f"Extracting partition {partition_name} from {image_path}")
+        firmware_file_list = extract_second_layer(image_path,
+                                                  temp_dir_path,
+                                                  extracted_archive_dir_path,
+                                                  partition_name,
+                                                  save=save)
+        third_layer_firmware_file_list = extract_third_layer(firmware_file_list,
+                                                             temp_dir_path,
+                                                             extracted_archive_dir_path,
+                                                             partition_name,
+                                                             save=save)
+        partition_firmware_files.extend(firmware_file_list)
+        partition_firmware_files.extend(third_layer_firmware_file_list)
+        logging.info(f"Found {len(firmware_file_list)} files in {image_path}")
+        return len(firmware_file_list) > 0
+    except (RuntimeError, ValueError) as err:
+        logging.warning(err)
+        return False
 
 
 def store_firmware_object(store_filename, original_filename, firmware_store_path, md5, sha256, sha1, android_app_list,
