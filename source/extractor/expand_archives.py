@@ -14,6 +14,7 @@ from extractor.app_extractor import app_extractor
 from extractor.bin_extractor.payload_dumper_go import payload_dumper_go_extractor
 from extractor.binwalk_extractor import binwalk_extract
 from extractor.ext4_extractor import extract_dat, extract_simg_ext4, extract_ext4, extract_ext4_debugfs
+from extractor.f2fs_guestfs_extractor import extract_f2fs_with_guestfs, f2fs_has_compression
 from extractor.lpunpack_extractor import lpunpack_extractor
 from extractor.mount_extractor import mount_extract, simg2img_and_mount_extract
 from extractor.nb0_extractor import extract_nb0
@@ -521,9 +522,20 @@ def _extract_raw_image_by_format(raw_image_path, extract_dir_path, fs_format):
             logging.debug("Image extraction successful with ext4extractor")
             return True
     elif fs_format == "f2fs":
+        # A kernel mount is correct whenever it succeeds: kernels without F2FS compression
+        # support refuse to mount images that use it.
         if mount_extract(raw_image_path, extract_dir_path):
             logging.debug("Image extraction successful with mount extractor (F2FS)")
             return True
+        if f2fs_has_compression(raw_image_path):
+            # Userspace F2FS readers and unblob/binwalk would copy compressed clusters without
+            # decompressing them, i.e. store corrupted files. Only a kernel can read these images.
+            if extract_f2fs_with_guestfs(raw_image_path, extract_dir_path):
+                logging.debug("Image extraction successful with libguestfs (compressed F2FS)")
+                return True
+            logging.error(f"Compressed F2FS image could not be extracted (mount and libguestfs failed): "
+                          f"{raw_image_path}")
+            return False
         if _extract_f2fs_direct(raw_image_path, extract_dir_path):
             logging.debug("Image extraction successful with f2fs-extractor")
             return True

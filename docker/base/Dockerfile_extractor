@@ -41,6 +41,22 @@ RUN set -eux; \
     apt-get clean; rm -rf /var/lib/apt/lists/*
 
 #####################################
+# libguestfs for compressed F2FS    #
+#####################################
+# Userspace F2FS readers cannot decompress F2FS-compressed files (e.g. Samsung Android 15).
+# libguestfs mounts such images read-only in a small VM whose Debian kernel supports F2FS
+# compression. Uses /dev/kvm when the (privileged) container sees it, else software emulation.
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libguestfs-tools "linux-image-$(dpkg --print-architecture)"; \
+    apt-get clean; rm -rf /var/lib/apt/lists/*; \
+    grep -q '^CONFIG_F2FS_FS_COMPRESSION=y' /boot/config-*
+COPY --chown=root:root --chmod=0755 docker/base/guestfs_copy.sh /usr/local/libexec/fmd/guestfs_copy.sh
+RUN echo "www ALL=(root) NOPASSWD: /usr/local/libexec/fmd/guestfs_copy.sh" > /etc/sudoers.d/guestfs \
+    && chmod 0440 /etc/sudoers.d/guestfs
+
+#####################################
 # General configuration             #
 #####################################
 RUN echo "www ALL=(ALL) NOPASSWD: /var/www/source/extractor/mount_copy.sh * * *, /bin/cp" > /etc/sudoers.d/mount
